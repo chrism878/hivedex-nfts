@@ -1,0 +1,38 @@
+# Its own data and limits, and no keys. Nothing here touches a HiveDEX node on the same computer.
+name: hivedex-nft
+
+services:
+  nft-node:
+    build: .
+    image: hivedex-nft:latest
+    container_name: hivedex-nft-node
+    restart: unless-stopped
+    environment:
+      HIVE_API_NODES: ${HIVE_API_NODES:-}
+      HIVEDEX_RPC: ${HIVEDEX_RPC:-https://rpc.hive-swap.com} # only to compare token fingerprints
+    ports:
+      - "127.0.0.1:8095:8095" # only reachable from this computer
+    volumes:
+      - nft_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8095/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5m
+    mem_limit: 384m # the token ledger is the bigger part
+    cpus: 0.5
+    pids_limit: 64
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  nft_data:
