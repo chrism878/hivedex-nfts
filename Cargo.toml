@@ -1,10 +1,10 @@
 [package]
 name = "hivedex-nft"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "HiveDEX NFTs: collections and NFTs worked out from Hive blocks"
 repository = "https://github.com/chrism878/hivedex-nfts"
+description = "HiveDEX NFTs: collections and NFTs worked out from Hive blocks"
 publish = false
 
 [dependencies]
@@ -14,13 +14,15 @@ hivedex-engine = { git = "https://github.com/CryptoGnome/hivedex", rev = "534172
 hivedex-hive-rpc = { git = "https://github.com/CryptoGnome/hivedex", rev = "5341725" }
 axum = "0.8"
 blake3 = "1.5"
+flate2 = "1.0"
 hex = "0.4"
 redb = "2.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "signal", "time", "net", "fs", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 [[bin]]
 name = "hivedex-nftd"

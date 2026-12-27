@@ -779,7 +779,7 @@ fn listed_nfts_are_locked() {
         s.no(list("bob", &[2], bad), "invalid action");
     }
     s.no(list("bob", &[2], "0.099 HIVE"), "too low");
-    s.no(list("bob", &[2], "1.000000 SWAP"), "decimals");
+    s.no(list("bob", &[2], "1.000000 SWAP"), "isn't accepted");
     s.no(list("bob", &[2], "5.000 PEPE"), "isn't accepted");
     s.ok(list("bob", &[1], "0.100 HBD"));
     s.ok(unlist("bob", 1));
@@ -846,4 +846,365 @@ fn two_buyers_in_one_transaction_cannot_mix_payments() {
     ops.push(share("dave", "bob", 1, 1));
     assert!(s.pays(ops).unwrap().contains("someone else"));
     assert_eq!(s.owner("STAR", 1).as_deref(), Some("bob"));
+}
+
+/* ---------- templates ---------- */
+
+fn template_fee(who: &str, code: &str, times: u128) -> Vec<HiveOperation> {
+    let half = |to| pay(who, to, 5 * times, L1Asset::Hive, &format!("hivedex-nft:template:{code}"));
+    vec![half(FEES), half(PARTNER)]
+}
+fn design(who: &str, op: &str, extra: Value) -> HiveOperation {
+    let mut body = json!({"op": op, "code": "STAR", "name": "Busker", "image": "https://x.io/b.png",
+        "fields": {"type": "Guitar", "level": 1}});
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    act(who, body)
+}
+fn template(who: &str, extra: Value) -> Vec<HiveOperation> {
+    let mut ops = template_fee(who, "STAR", 1);
+    ops.push(design(who, "nft.create_template", extra));
+    ops
+}
+fn copies(who: &str, template: u64, items: Value) -> HiveOperation {
+    act(who, json!({"op": "nft.mint_template", "code": "STAR", "template": template, "items": items}))
+}
+
+#[test]
+fn a_template_mints_matching_copies() {
+    let mut s = Sim::star(100);
+    s.ok(template("alice", json!({"max_copies": 5})));
+    assert_eq!(s.activity().last().unwrap().paid_raw, Some(10));
+    s.ok(copies("alice", 1, json!([{"to": "bob", "copies": 3}, {"to": "carol", "fields": {"level": 7}}])));
+    let n = |s: &Sim, id| s.chain.nft("STAR", id).unwrap().unwrap();
+    let third = n(&s, 3);
+    assert_eq!((third.nft.owner.as_str(), third.nft.name.as_str(), third.nft.image.as_str()), ("bob", "Busker", "https://x.io/b.png"));
+    assert_eq!((third.nft.template, third.nft.copy, third.max_copies), (Some(1), Some(3), Some(5)));
+    assert_eq!(serde_json::to_value(&third.nft.fields).unwrap(), json!({"type": "Guitar", "level": 1}));
+    assert_eq!(serde_json::to_value(&n(&s, 4).nft.fields).unwrap(), json!({"type": "Guitar", "level": 7}));
+    // Two more would be six, or five with only one left.
+    s.no(copies("alice", 1, json!([{"to": "bob", "copies": 2}])), "template's limit");
+    s.ok(burn("bob", "STAR", &[1]));
+    s.ok(copies("alice", 1, json!([{"to": "bob"}])));
+    assert_eq!(n(&s, 5).nft.copy, Some(5));
+    s.no(copies("alice", 1, json!([{"to": "bob"}])), "template's limit"); // burning doesn't make room
+    // Copies can be sent and sold like any other NFT, and plain minting still works.
+    s.ok(send("bob", "STAR", &[2], "dave"));
+    s.ok(mint("alice", "STAR", &["bob"]));
+    assert_eq!(n(&s, 6).nft.template, None);
+    // Every reader sees the design.
+    assert!(s.chain.owned_by("dave", "", 9).unwrap().iter().all(|v| v.nft.name == "Busker"));
+    assert_eq!(s.chain.nfts("STAR", 0, 9).unwrap()[0].nft.name, "Busker");
+    s.ok(list("dave", &[2], "1.000 HIVE"));
+    assert_eq!(s.chain.market(None, None, MarketSort::Newest, 0, 9).unwrap().0[0].nft.name, "Busker");
+}
+
+#[test]
+fn copies_change_only_where_they_may() {
+    let mut s = Sim::star(100);
+    s.ok(template("alice", json!({})));
+    s.no(copies("alice", 1, json!([{"to": "bob", "fields": {"type": "Drums"}}])), "permanent");
+    s.no(copies("alice", 1, json!([{"to": "bob", "fields": {"colour": "red"}}])), "no such field");
+    s.no(copies("alice", 1, json!([{"to": "bob", "fields": {"level": "high"}}])), "wrong type");
+    s.ok(copies("alice", 1, json!([{"to": "bob", "copies": 2}])));
+    s.no(edit("alice", 1, json!({"type": "Drums"})), "permanent");
+    s.ok(posting(edit("gamebot", 1, json!({"level": 9}))));
+    let level = |id| s.chain.nft("STAR", id).unwrap().unwrap().nft.fields["level"].clone();
+    assert_eq!((level(1), level(2)), (FieldValue::Number(9), FieldValue::Number(1)));
+}
+
+#[test]
+fn a_design_locks_with_its_first_copy() {
+    let mut s = Sim::star(100);
+    s.ok(template("alice", json!({"max_copies": 9})));
+    s.ok(design("alice", "nft.set_template", json!({"template": 1, "name": "Singer", "max_copies": 20})));
+    s.no(design("bob", "nft.set_template", json!({"template": 1})), "only the collection's creator");
+    s.no(design("alice", "nft.set_template", json!({"template": 2})), "no such template");
+    s.ok(copies("alice", 1, json!([{"to": "bob", "copies": 4}])));
+    s.no(design("alice", "nft.set_template", json!({"template": 1})), "first copy");
+    let limit = |who, max| act(who, json!({"op": "nft.limit_template", "code": "STAR", "template": 1, "max_copies": max}));
+    s.no(limit("alice", 21), "can't go up");
+    s.no(limit("alice", 3), "already minted");
+    s.no(limit("alice", 0), "at least 1");
+    s.no(limit("bob", 10), "only the collection's creator");
+    s.ok(limit("alice", 4));
+    s.no(copies("alice", 1, json!([{"to": "bob"}])), "template's limit");
+    // One without a limit can be given one later.
+    s.ok(template("alice", json!({})));
+    let t = s.chain.templates("STAR", 0, 9).unwrap();
+    assert_eq!(t.iter().map(|t| (t.id, t.minted, t.design.max_copies)).collect::<Vec<_>>(), [(1, 4, Some(4)), (2, 0, None)]);
+    s.no(act("alice", json!({"op": "nft.limit_template", "code": "STAR", "template": 2, "max_copies": 101})), "can't go up");
+    s.ok(act("alice", json!({"op": "nft.limit_template", "code": "STAR", "template": 2, "max_copies": 50})));
+}
+
+#[test]
+fn who_can_use_templates() {
+    let mut s = Sim::star(6);
+    s.ok(act("alice", json!({"op": "nft.set_minter", "code": "STAR", "account": "gamebot", "allowed": true})));
+    s.no(template("bob", json!({})), "only the collection's creator");
+    s.no(template("gamebot", json!({})), "only the collection's creator"); // minters mint, they don't design
+    s.no(template("alice", json!({"max_copies": 7})), "collection's maximum");
+    s.no(template("alice", json!({"max_copies": 0})), "at least 1");
+    s.no(template("alice", json!({"name": " "})), "needs a name");
+    s.no(template("alice", json!({"image": "javascript:x"})), "image link");
+    s.no(template("alice", json!({"fields": {"colour": "red"}})), "no such field");
+    s.ok(template("alice", json!({})));
+    s.no(copies("bob", 1, json!([{"to": "bob"}])), "can't mint");
+    s.no(copies("alice", 9, json!([{"to": "bob"}])), "no such template");
+    s.no(copies("alice", 1, json!([{"to": "bob", "copies": 0}])), "1 to 50");
+    s.no(copies("alice", 1, json!([])), "1 to 50");
+    s.no(copies("alice", 1, json!([{"to": "bob", "copies": u64::MAX}, {"to": "bob", "copies": 2}])), "1 to 50");
+    s.no(copies("alice", 1, json!([{"to": "null"}])), "null");
+    s.no(posting(copies("alice", 1, json!([{"to": "bob"}]))), "Active key");
+    s.no(copies("alice", 1, json!([{"to": "bob", "copies": 7}])), "maximum supply"); // no limit of its own
+    s.ok(copies("gamebot", 1, json!([{"to": "bob", "copies": 6}])));
+    s.ok(act("alice", json!({"op": "nft.close_minting", "code": "STAR"})));
+    s.no(template("alice", json!({})), "closed");
+}
+
+#[test]
+fn every_template_needs_its_own_fee() {
+    let mut s = Sim::star(100);
+    let make = || design("alice", "nft.create_template", json!({}));
+    s.no(make(), "fee is missing");
+    let mut half = template_fee("alice", "STAR", 1);
+    half.truncate(1);
+    half.push(make());
+    s.no(half, "fee is missing");
+    let mut other = template_fee("alice", "ROCK", 1); // paid for another collection
+    other.push(make());
+    s.no(other, "fee is missing");
+    let mut theirs = template_fee("bob", "STAR", 1); // paid by somebody else
+    theirs.push(make());
+    s.no(theirs, "fee is missing");
+    let hbd = |to| pay("alice", to, 5, L1Asset::Hbd, "hivedex-nft:template:STAR");
+    s.no(vec![hbd(FEES), hbd(PARTNER), make()], "in HIVE");
+    // One fee, two templates: only the first is made. Two fees make both.
+    let mut two = template_fee("alice", "STAR", 1);
+    two.extend([make(), make()]);
+    s.block(two);
+    assert_eq!(s.chain.collection("STAR").unwrap().unwrap().templates, 1);
+    let mut paid = template_fee("alice", "STAR", 2);
+    paid.extend([make(), make()]);
+    s.block(paid);
+    assert_eq!(s.chain.collection("STAR").unwrap().unwrap().templates, 3);
+}
+
+#[test]
+fn new_rules_start_at_their_block_and_leave_the_past_alone() {
+    let cfg = |v2_block| ChainConfig { v2_block, ..ChainConfig::mainnet(START) };
+    let mut s = Sim::with(cfg(START + 6));
+    s.ok(reserve("alice", "STAR"));
+    s.ok(create("alice", "STAR", 100));
+    s.no(template("alice", json!({})), "isn't switched on yet");
+    s.no(act("alice", json!({"op": "nft.set_currencies", "code": "STAR", "currencies": ["HIVE"]})), "isn't switched on yet");
+    // Nothing the older program wouldn't have written.
+    let stored = serde_json::to_string(&s.chain.collection("STAR").unwrap().unwrap()).unwrap();
+    assert!(!stored.contains("templates") && !stored.contains("currencies"), "{stored}");
+    s.skip(2);
+    s.ok(template("alice", json!({})));
+
+    // A node that went past that block without knowing the rules has to start again. One that
+    // updated in time carries on.
+    let path = s.dir.path().join("late.redb");
+    for (blocks, kept) in [(6, true), (7, false)] {
+        let cfg = |v2_block| ChainConfig { v3_block: START + 99, ..cfg(v2_block) };
+        let _ = std::fs::remove_file(&path);
+        let late = NftChain::open(&path, cfg(START + 6)).unwrap();
+        s.blocks[..blocks].iter().for_each(|b| { late.apply_block(b, &NoTokens).unwrap(); });
+        drop(late);
+        let db = redb::Database::create(&path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(redb::TableDefinition::<&str, &[u8]>::new("nft_meta")).unwrap().remove("rules").unwrap();
+        w.commit().unwrap();
+        drop(db);
+        let again = NftChain::open(&path, cfg(START + 6)).unwrap();
+        assert_eq!(again.synced_block().unwrap().is_some(), kept, "{blocks} blocks");
+    }
+}
+
+#[test]
+fn a_creator_can_choose_hive_or_hbd() {
+    let mut s = Sim::shop(); // #1 is for sale for 100 HIVE
+    let accept = |who, what: Value| act(who, json!({"op": "nft.set_currencies", "code": "STAR", "currencies": what}));
+    s.no(accept("bob", json!(["HIVE"])), "only the collection's creator");
+    s.no(accept("alice", json!([])), "1 to 50");
+    s.no(accept("alice", json!(["hive"])), "invalid currency");
+    s.no(accept("alice", json!(["HP"])), "invalid currency");
+    s.no(accept("alice", json!(["NOSUCH"])), "no such token");
+    s.ok(hold("carol", 1, "100.000 HIVE", 100));
+    s.ok(accept("alice", json!(["HBD"])));
+    s.no(list("bob", &[2], "1.000 HIVE"), "doesn't accept");
+    s.ok(list("bob", &[2], "1.000 HBD"));
+    // Someone already paying isn't cut off. Nobody new can start.
+    let ops = s.full_price();
+    assert_eq!(s.pays(ops), None);
+    s.ok(accept("alice", Value::Null));
+    s.ok(list("carol", &[1], "100.000 HIVE"));
+    s.ok(accept("alice", json!(["HBD"])));
+    s.no(hold("dave", 1, "100.000 HIVE", 100), "doesn't accept");
+    s.ok(accept("alice", json!(["HBD", "HIVE"])));
+    s.ok(hold("dave", 1, "100.000 HIVE", 100));
+}
+
+/* ---------- no limit ---------- */
+
+fn create_with(code: &str, max: Value) -> Vec<HiveOperation> {
+    let mut ops = vec![];
+    ops.extend(reserve("alice", code));
+    ops.push(act("alice", json!({"op": "nft.create", "code": code, "max_supply": max, "royalty_bps": 0, "metadata": {"name": "X"}})));
+    ops
+}
+fn lower(max: u64) -> HiveOperation {
+    act("alice", json!({"op": "nft.lower_limits", "code": "OPEN", "max_supply": max}))
+}
+
+#[test]
+fn a_collection_can_have_no_limit_and_get_one_later() {
+    let mut s = Sim::new();
+    s.block(create_with("OPEN", Value::Null));
+    let max = |s: &Sim| s.chain.collection("OPEN").unwrap().unwrap().max_supply;
+    assert_eq!(max(&s), None);
+    let plain = |n| act("alice", json!({"op": "nft.mint", "code": "OPEN", "items": vec![json!({"to": "bob"}); n]}));
+    s.ok(plain(3));
+    // A template in it can still be limited, or not.
+    let make = |extra: Value| {
+        let mut body = json!({"op": "nft.create_template", "code": "OPEN", "name": "Rare"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let mut ops = template_fee("alice", "OPEN", 1);
+        ops.push(act("alice", body));
+        ops
+    };
+    s.ok(make(json!({"max_copies": 2})));
+    s.ok(make(json!({})));
+    s.no(make(json!({"max_copies": MAX_COLLECTION_SUPPLY + 1})), "collection's maximum");
+    let copies = |t, n| act("alice", json!({"op": "nft.mint_template", "code": "OPEN", "template": t, "items": [{"to": "bob", "copies": n}]}));
+    s.no(copies(1, 3), "template's limit");
+    s.ok(copies(2, 50));
+    s.ok(act("alice", json!({"op": "nft.limit_template", "code": "OPEN", "template": 2, "max_copies": 60})));
+    // 53 are minted. The first limit can be anything from there, and then only goes down.
+    s.no(lower(52), "already minted");
+    s.no(lower(MAX_COLLECTION_SUPPLY + 1), "can't go up");
+    s.ok(lower(28_800_000));
+    assert_eq!(max(&s), Some(28_800_000));
+    s.no(lower(28_800_001), "can't go up");
+    s.ok(lower(53));
+    s.no(plain(1), "maximum supply");
+}
+
+#[test]
+fn leaving_the_limit_out_is_not_the_same_as_having_none() {
+    let mut s = Sim::new();
+    let mut ops = create_with("OPEN", json!(5));
+    let body = json!({"op": "nft.create", "code": "OPEN", "royalty_bps": 0, "metadata": {"name": "X"}});
+    *ops.last_mut().unwrap() = act("alice", body);
+    s.block(ops);
+    assert!(s.chain.collection("OPEN").unwrap().is_none());
+    for bad in [json!(0), json!(MAX_COLLECTION_SUPPLY + 1)] {
+        s.block(create_with("OPEN", bad));
+        assert!(s.chain.collection("OPEN").unwrap().is_none());
+    }
+    s.block(create_with("OPEN", json!(MAX_COLLECTION_SUPPLY)));
+    assert!(s.chain.collection("OPEN").unwrap().is_some());
+}
+
+#[test]
+fn no_limit_starts_at_its_block() {
+    let cfg = ChainConfig { v3_block: START + 3, ..ChainConfig::mainnet(START) };
+    let mut s = Sim::with(cfg.clone());
+    for max in [Value::Null, json!(10_000_001)] {
+        s.block(create_with("OPEN", max));
+        assert!(s.activity().last().unwrap().error.as_ref().unwrap().contains("for now"));
+    }
+    s.block(create_with("OLD", json!(10_000_000)));
+    // Stored exactly as the older program wrote it.
+    let stored = serde_json::to_string(&s.chain.collection("OLD").unwrap().unwrap()).unwrap();
+    assert!(stored.contains(r#""max_supply":10000000,"#), "{stored}");
+    s.block(create_with("OPEN", Value::Null));
+    assert!(s.chain.collection("OPEN").unwrap().is_some());
+
+    // The version before this one wrote "2". Past the block it has to read the chain again.
+    let path = s.dir.path().join("late.redb");
+    for (blocks, kept) in [(3, true), (4, false)] {
+        let _ = std::fs::remove_file(&path);
+        let late = NftChain::open(&path, cfg.clone()).unwrap();
+        s.blocks[..blocks].iter().for_each(|b| { late.apply_block(b, &NoTokens).unwrap(); });
+        drop(late);
+        let db = redb::Database::create(&path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(redb::TableDefinition::<&str, &[u8]>::new("nft_meta")).unwrap().insert("rules", b"2".as_slice()).unwrap();
+        w.commit().unwrap();
+        drop(db);
+        assert_eq!(NftChain::open(&path, cfg.clone()).unwrap().synced_block().unwrap().is_some(), kept, "{blocks} blocks");
+    }
+}
+
+/* ---------- the list of nodes, and the archive ---------- */
+
+fn announce(who: &str, url: &str) -> HiveOperation {
+    posting(act(who, json!({"op": "node.announce", "name": "My node", "url": url, "region": "US-East"})))
+}
+
+#[test]
+fn a_node_can_be_listed_changed_and_removed() {
+    let mut s = Sim::new();
+    s.ok(announce("bob", "https://nft.bob.example"));
+    s.ok(announce("alice", "https://a.example:8443"));
+    s.ok(announce("bob", "https://new.bob.example"));
+    let list = |s: &Sim| s.chain.nodes().unwrap().iter().map(|n| format!("{} {}", n.account, n.url)).collect::<Vec<_>>();
+    assert_eq!(list(&s), ["alice https://a.example:8443", "bob https://new.bob.example"]);
+    assert_eq!(s.activity().last().unwrap().kind, "node.announce");
+    for bad in [
+        "http://a.example", "https://a.example/", "https://a.example/path", "https://localhost", "https://127.0.0.1", "https://1.2.3.4:8443",
+        "https://a.example:80", "https://a.example:0443", "https://a.example:99999", "https://u@a.example", "https://A.example", "https://a..example", "https://-a.example",
+        "https://[::1]", "https://a.example?x", "javascript:x", "",
+    ] {
+        s.no(announce("carol", bad), "address must look like");
+    }
+    s.no(act("carol", json!({"op": "node.announce", "name": " ", "url": "https://a.example"})), "name");
+    s.no(act("carol", json!({"op": "node.announce", "name": "a\nb", "url": "https://a.example"})), "name");
+    s.ok(posting(act("alice", json!({"op": "node.remove"}))));
+    assert_eq!(list(&s).len(), 1);
+}
+
+#[test]
+fn the_node_list_never_changes_the_fingerprint() {
+    // The version before this one saw an action it didn't know. Both must end up with the same ledger.
+    let run = |op: &str| {
+        let mut s = Sim::star(9);
+        s.block(vec![posting(act("bob", json!({"op": op, "name": "N", "url": "https://a.example"})))]);
+        s.block(vec![mint("alice", "STAR", &["bob"])])
+    };
+    assert_eq!(run("node.announce"), run("nothing.known"));
+    assert_eq!(run("node.remove"), run("nothing.known"));
+}
+
+#[test]
+fn an_archive_holds_everything_and_shows_tampering() {
+    let mut s = Sim::shop();
+    s.ok(announce("bob", "https://nft.bob.example"));
+    let mut file = vec![];
+    let info = s.chain.write_archive(&mut file).unwrap().unwrap();
+    assert_eq!(info.fingerprint, s.chain.snapshot_fingerprint().unwrap());
+    assert_eq!(Some(info.state_root.clone()), s.chain.state_root(info.block).unwrap());
+    assert_eq!(check_archive(&file[..]).unwrap(), info);
+    // Another node's file is the same, byte for byte.
+    let mut again = vec![];
+    s.chain.write_archive(&mut again).unwrap();
+    assert_eq!(file, again);
+
+    use std::io::{Read, Write};
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&file[..]).read_to_string(&mut text).unwrap();
+    assert!(text.contains("\"owner\":\"bob\""));
+    let pack = |text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        gz.write_all(text.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    assert!(check_archive(&pack(&text)[..]).is_ok());
+    let changed = text.replacen("\"owner\":\"bob\"", "\"owner\":\"eve\"", 1);
+    assert!(check_archive(&pack(&changed)[..]).is_err());
+    let cut = &text[..text.trim_end().rfind('\n').unwrap()];
+    assert!(check_archive(&pack(cut)[..]).is_err());
+    assert!(check_archive(&file[..file.len() / 2]).is_err());
 }

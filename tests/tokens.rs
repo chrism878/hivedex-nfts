@@ -192,3 +192,64 @@ fn prices_are_written_one_way() {
     let key = |p: &str| Price::try_from(p.to_string()).unwrap().sort_key();
     assert!(key("2.000 HIVE") > key("1.50000000 SWAP"));
 }
+
+/* ---------- any token ---------- */
+
+fn sell(price: &str) -> HiveOperation {
+    nft("bob", json!({"op": "nft.list", "nfts": [{"code": "STAR", "id": 1}], "price": price}))
+}
+fn accept(what: Value) -> HiveOperation {
+    nft("alice", json!({"op": "nft.set_currencies", "code": "STAR", "currencies": what}))
+}
+
+#[test]
+fn a_token_works_as_soon_as_it_exists() {
+    let mut s = Sim::new();
+    s.refused(sell("5.0000 LATE"), "isn't accepted");
+    s.refused(accept(json!(["LATE"])), "no such token");
+    s.block(vec![
+        hive("carol", "hive-swap.com", 50_000, "hivedex:reserve:LATE"),
+        act("hivedex", "carol", json!({"op": "token.create", "symbol": "LATE", "precision": 4,
+            "max_supply": "1000000000", "mintable": false, "initial_supply": "1000000000"})),
+        sell("5.0000 LATE"), // not in the very block it's made in
+    ]);
+    assert!(s.last().error.unwrap().contains("isn't accepted"));
+    s.refused(sell("5.000 LATE"), "isn't accepted"); // it has 4 decimals
+    s.block(vec![sell("5.0000 LATE")]);
+    assert_eq!(s.last().error, None);
+    s.block(vec![hive("carol", FEES, 10, "hivedex-nft:hold:STAR/1:5.0000 LATE")]);
+    assert_eq!(s.last().error, None);
+    s.block(vec![tokens("carol", "LATE", &[("bob", 47_000), ("alice", 2_500), (FEES, 250), (PARTNER, 250)])]);
+    assert_eq!((s.last().error, s.owner().as_str()), (None, "carol"));
+    assert_eq!(s.ledger.balance("bob", "LATE").unwrap(), 47_000);
+}
+
+#[test]
+fn a_creator_can_add_and_remove_tokens() {
+    let mut s = Sim::new();
+    s.block(vec![accept(json!(["PEPE", "HIVE"]))]);
+    assert_eq!(s.last().error, None);
+    s.refused(sell(PRICE), "doesn't accept");
+    s.refused(hold("carol"), "doesn't accept"); // it was listed for HASHSCORE before
+    s.block(vec![sell("1.000000 PEPE")]);
+    assert_eq!(s.last().error, None);
+    s.block(vec![accept(json!(["HASHSCORE"]))]);
+    s.block(vec![sell(PRICE)]);
+    s.block(vec![hold("carol")]);
+    // Taking it away again doesn't cut off a buyer who is already paying.
+    s.block(vec![accept(json!(["HBD"]))]);
+    s.block(vec![tokens("carol", "HASHSCORE", &DUE)]);
+    assert_eq!((s.last().error, s.owner().as_str()), (None, "carol"));
+}
+
+#[test]
+fn naming_a_token_waits_for_the_token_ledger() {
+    let mut s = Sim::new();
+    for op in [sell("1.000000 PEPE"), accept(json!(["PEPE"]))] {
+        let b = s.make(vec![op]);
+        assert!(matches!(s.chain.apply_block(&b, &s.ledger), Err(ChainError::LedgerBehind(_))));
+        s.ledger.apply_block(&b).unwrap();
+        s.chain.apply_block(&b, &s.ledger).unwrap();
+        assert_eq!(s.last().error, None);
+    }
+}

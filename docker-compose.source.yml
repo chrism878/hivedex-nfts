@@ -13,6 +13,8 @@ services:
     environment:
       HIVE_API_NODES: ${HIVE_API_NODES:-}
       HIVEDEX_RPC: ${HIVEDEX_RPC:-https://rpc.hive-swap.com} # only to compare token fingerprints
+      PUBLIC_URL: ${PUBLIC_URL:-} # your own address, such as https://nft.example.com. Optional
+      CHECK_NODES: ${CHECK_NODES:-false} # "true" also checks every node on the list once a minute
     ports:
       - "127.0.0.1:8095:8095" # only reachable from this computer
     volumes:

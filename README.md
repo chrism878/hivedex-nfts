@@ -33,6 +33,9 @@ bash compare.sh
 `SAME` means your node worked out the same NFT ledger as ours. If it says `DIFFERENT`, please open an issue with what
 it printed: that's exactly the kind of problem we want to find.
 
+**Then get on the list** at https://hivedex.exchange/nft#/nodes, where everyone can see that your ledger matches. Your node
+needs a web address for that: see "A public address" below.
+
 NFTs are ready within minutes. HiveDEX's token history takes longer, about 2 hours on a small server. Until then
 the node may stop and wait at the first sale paid in a token.
 
@@ -42,6 +45,9 @@ the node may stop and wait at the first sale paid in a token.
 | Read the log | `docker compose logs --tail 50` |
 | Update | `git fetch --depth 1 origin ready && git reset --hard FETCH_HEAD && docker compose up -d --build` |
 | Remove it and its data | `docker compose down -v` |
+
+If you installed it before December 27, 2026, please update. The rules changed at block 112,874,000, and an older version
+works out a different ledger from there. After updating, it reads the NFT chain again by itself.
 
 It checks its token ledger against `https://rpc.hive-swap.com` every minute. To use another HiveDEX node, put
 `HIVEDEX_RPC=https://your-node` in a file named `.env` and start it again.
@@ -54,23 +60,67 @@ It checks its token ledger against `https://rpc.hive-swap.com` every minute. To 
 | `src/chain.rs` | Applying blocks, ownership, fees, fingerprints |
 | `src/ledger.rs` | HiveDEX's token ledger, run inside this node to check token payments |
 | `src/main.rs` | The node: follows Hive and answers questions |
+| `src/nodes.rs`, `src/check.rs` | The list of nodes, and asking each one how it's doing |
+| `src/archive.rs` | The whole ledger in one file to download |
+| `src/guard.rs` | Limits for visitors from the internet |
 | `tests/` | Tests with made-up blocks. Token payments are tested against HiveDEX's real code |
 
 Run the tests with `cargo test`. The website isn't in this repository.
 
 ## Asking the node
 
-It answers on `http://127.0.0.1:8095`, only from the computer it runs on:
+It answers on `http://127.0.0.1:8095`, only from the computer it runs on unless you give it a public address:
 
 | Address | Answer |
 |---|---|
 | `/health` | How far along it is, and its fingerprint |
 | `/v1/collections`, `/v1/collections/CODE` | Collections. Lists take `?after=` and `?limit=` (100 at most) |
-| `/v1/collections/CODE/nfts`, `/v1/nfts/CODE/ID` | NFTs |
+| `/v1/collections/CODE/nfts`, `/v1/nfts/CODE/ID` | NFTs, with what their template gives them filled in |
+| `/v1/collections/CODE/templates`, `/v1/collections/CODE/templates/NUMBER` | Templates |
 | `/v1/accounts/NAME/nfts` | What an account owns. Here `?after=` is `CODE/ID` |
 | `/v1/market` | What's for sale. Takes `?code=`, `?currency=`, `?sort=new`, `low` or `high`, `?offset=` |
 | `/v1/activity` | What went through or was refused, and why. Takes one of `?tx=`, `?account=`, `?nft=CODE/ID`, `?code=`, and `?before=SEQ` |
-| `/v1/state-root/BLOCK`, `/v1/snapshot` | Fingerprints for comparing nodes |
+| `/v1/state-root/BLOCK` | Fingerprint after a block, for comparing nodes |
+| `/v1/snapshot` | One fingerprint of the whole ledger right now. Only from the server itself |
+| `/v1/nodes` | Who runs a node, and how each one is doing |
+| `/v1/archive`, `/v1/archive/download` | The whole ledger in one file, and its fingerprint |
+
+## A public address
+
+Put a web server with https in front of the node and point it at port 8095. Caddy does the certificate by itself:
+
+```
+nft.example.com {
+	reverse_proxy 127.0.0.1:8095
+}
+```
+
+Visitors get 20 questions a second each, with bursts of 40. The node goes by the last address in `X-Forwarded-For`, but
+only when the request comes from this computer or a private network. Anything from there without that header isn't
+limited, so the web server has to set it. Caddy does.
+
+**Get on the list:** press "Add my node" at https://hivedex.exchange/nft#/nodes, or post this to Hive yourself with a
+Posting key, under the chain's ID. One node for each account. Posting again replaces it.
+
+```json
+{"op": "node.announce", "name": "My node", "url": "https://nft.example.com", "region": "US-East"}
+{"op": "node.remove"}
+```
+
+The list isn't part of the NFT ledger, so it never changes a fingerprint. A node with `CHECK_NODES=true` asks everyone
+on it once a minute whether they're up and compares fingerprints. It connects only to public addresses over https.
+`PUBLIC_URL` is a node's own address, shown as the archive.
+
+## The archive
+
+Every node saves the whole ledger to one file at every block that divides by 28,800, about once a day, and the first
+time as soon as it has caught up. At the same block every node's file has the same fingerprint. To check one you downloaded:
+
+```bash
+docker compose cp FILE nft-node:/data/check.gz && docker compose exec nft-node hivedex-nftd check-archive /data/check.gz
+```
+
+It's gzipped text: which block it's from, then a line for each entry, then the number of entries and their fingerprint.
 
 ## Actions
 
@@ -79,7 +129,7 @@ Up to 50 NFTs per action, and 8 KB. ID: `hivedex-nft`, or `hivedex-nft-test` for
 
 | Action | Who | Fields |
 |---|---|---|
-| `nft.create` | Whoever paid for the code | `code`, `max_supply`, `royalty_bps` (500 = 5%), `metadata`, `fields` |
+| `nft.create` | Whoever paid for the code | `code`, `max_supply` (1 to 1,000,000,000, or `null` for no limit), `royalty_bps` (500 = 5%), `metadata`, `fields` |
 | `nft.mint` | Creator or approved minters | `code`, `items`: `to`, `name`, `image`, `image_sha256`, `fields` |
 | `nft.transfer` | Owner | `nfts`: `code` and `id`, `to`, `memo` |
 | `nft.burn` | Owner | `nfts` |
@@ -92,6 +142,11 @@ Up to 50 NFTs per action, and 8 KB. ID: `hivedex-nft`, or `hivedex-nft-test` for
 | `nft.lower_limits` | Creator | `code`, `max_supply`, `royalty_bps` |
 | `nft.set_minter` | Creator | `code`, `account`, `allowed` |
 | `nft.close_minting` | Creator | `code` |
+| `nft.set_currencies` | Creator | `code`, `currencies`, such as `["HIVE", "LIMITLESS"]`, or `null` for all of them |
+| `nft.create_template` | Creator, with a fee | `code`, `name`, `image`, `image_sha256`, `fields`, `max_copies` |
+| `nft.set_template` | Creator, before the first copy | The same, plus `template` |
+| `nft.limit_template` | Creator | `code`, `template`, `max_copies` |
+| `nft.mint_template` | Creator or approved minters | `code`, `template`, `items`: `to`, `copies`, `fields` |
 
 Before `nft.create`, pay the creation fee with the memo `hivedex-nft-test:reserve:CODE`: two transfers in one Hive
 transaction, as described under "Who gets the fees". `nft.create` can go in that same transaction. The code is held for
@@ -114,6 +169,27 @@ Like Hive Engine data properties. The creator sets them up for the whole collect
 - Names are 1 to 25 letters and digits. `Level` and `level` count as the same name.
 - Not included yet: locking tokens inside NFTs, and lending.
 
+## Maximum supply
+
+A collection has a maximum supply, or none (`"max_supply": null`). One without a limit can be given one later with
+`nft.lower_limits`. After that it can only go down, never up or away. Leaving `max_supply` out of `nft.create` is
+refused. On the test chain this starts at block 112,882,000. Before that every collection needed a maximum of
+10,000,000 or less.
+
+## Templates
+
+Set a card up once, then mint copies of it by number. `{"op": "nft.mint_template", "code": "STAR", "template": 123,
+"items": [{"to": "pinkfloyd878", "copies": 3}]}` mints three. Templates are optional: `nft.mint` works as before.
+
+- **Fee:** 0.010 HIVE, half to each fee account, in the same Hive transaction as `nft.create_template`. Both transfers
+  have the memo `ID:template:CODE`. Two templates in one transaction need twice the fee in each transfer.
+- **Limit:** `max_copies`, or leave it out so only the collection's maximum supply applies. It can be lowered, or
+  added later, but never raised or removed. Burning a copy doesn't make room for another.
+- **Locked after the first copy:** the name, image and fields. Until then the creator can replace them.
+- **Fields:** a permanent field in the template is the same on every copy for good. The others are starting values,
+  and each copy can change them.
+- Each copy knows its `template` and its `copy` number. Its name and image are kept only in the template.
+
 ## Sales
 
 A listed NFT can't be sent or burned until it's sold or unlisted. Buying takes two transactions from the buyer:
@@ -123,12 +199,20 @@ A listed NFT can't be sent or burned until it's sold or unlisted. Buying takes t
    The node then lists, under `listing.hold.payments`, exactly who has to be paid what.
 2. **Pay:** one transaction with every one of those payments, each with the memo `ID:buy:CODE/NUMBER`.
 
-**Prices in HiveDEX tokens** work the same, for the tokens listed in `ChainConfig` (HASHSCORE and SWAP). Reserving
+**Prices in HiveDEX tokens** work the same, for any token on HiveDEX, from the block after it was created. The
+price is written with exactly as many decimals as the token has, and is at least 100 of its smallest unit. Reserving
 costs 0.010 HIVE. The payment is one HiveDEX `token.transfer_many` that pays everyone, with the same `buy` memo.
 Posting one proves nothing by itself, so the node runs HiveDEX's own ledger code and checks that it went through.
 On first start that ledger reads HiveDEX's whole history. Until it has caught up, HIVE and HBD sales work as usual,
 but the node waits at the first block that holds a token payment. Every minute it compares fingerprints with
 `HIVEDEX_RPC`, and waits if they differ.
+
+**Choosing currencies:** the creator can say which of HIVE, HBD and HiveDEX tokens the collection's NFTs can be sold for,
+and change it at any time. When one is removed, NFTs already listed in it can't be reserved until the owner lists them in
+another. A buyer who had already reserved one can still pay.
+
+Templates, any-token prices and choosing currencies start at block 112,874,000 on the test chain. Before that it took
+only HASHSCORE and SWAP. A node that updates later reads the NFT chain again from the start by itself.
 
 When HiveDEX changes its rules, update the `rev` of the `hivedex-*` lines in `Cargo.toml` before the change takes effect.
 
@@ -143,6 +227,7 @@ The market gets 1%, shared as below, the creator gets the royalty, and the selle
 |---|---|---|
 | New collection, 50 HIVE | 25 | 25 |
 | 1% of each sale | half | half |
+| New template, 0.010 HIVE | 0.005 | 0.005 |
 | Reserving an NFT, 0.1% | all | |
 
 The payer pays each account directly, so nobody holds the other's money or has to pay it out later. When an amount

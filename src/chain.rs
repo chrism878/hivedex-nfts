@@ -1,3 +1,5 @@
+use crate::archive::{ArchiveInfo, ArchiveWriter};
+use crate::nodes::*;
 use crate::ops::*;
 use hivedex_protocol::{
     parse_custom_json, AccountName, HiveBlock, HiveOperation, HiveTransaction,
@@ -9,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Everything nodes must agree on. Keys: `c/CODE` collection, `r/CODE` paid reservation,
-/// `n/CODE/ID` NFT, `o/ACCOUNT/CODE/ID` who owns what, `s/CODE/ID` for sale.
+/// `n/CODE/ID` NFT, `o/ACCOUNT/CODE/ID` who owns what, `s/CODE/ID` for sale,
+/// `t/CODE/NUMBER` template.
 const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("nft_state");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("nft_meta");
 const ROOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("nft_state_roots");
@@ -18,8 +21,12 @@ const ACTIVITY: TableDefinition<u64, &[u8]> = TableDefinition::new("nft_activity
 
 /// Finds activity: `tx/ID/SEQ`, `account/NAME/SEQ`, `code/CODE/SEQ`, `nft/CODE/ID/SEQ`.
 const LOOKUP: TableDefinition<&str, ()> = TableDefinition::new("nft_lookup");
+/// Who runs a node, by account. Not part of the ledger or its fingerprint.
+const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nft_nodes");
 /// Raise this when stored history changes shape. The node then reads the chain again from the start.
 const FORMAT: &str = "3";
+/// The newest rules this program knows. See `is_outdated`.
+const RULES: &str = "3";
 
 /// How long a buyer has to pay after reserving an NFT (about 3 minutes, as in HiveDEX).
 pub const HOLD_BLOCKS: u64 = 60;
@@ -30,6 +37,16 @@ pub const RESERVATION_BLOCKS: u64 = 1_000;
 pub const TEST_START_BLOCK: u64 = 112_825_000;
 /// From here the test chain shares its fees (about 4:35 AM Eastern, 2026-12-25).
 pub const TEST_SHARED_FEES_BLOCK: u64 = 112_829_200;
+
+/// From here the test chain has templates, prices in any HiveDEX token, and each creator's choice of
+/// currencies (about 5:50 PM Eastern, 2026-12-26).
+pub const TEST_V2_BLOCK: u64 = 112_874_000;
+
+/// From here the test chain has collections with no limit, or one over 10,000,000 (about 12:40 AM
+/// Eastern, 2026-12-27).
+pub const TEST_V3_BLOCK: u64 = 112_882_000;
+/// The highest maximum supply before that.
+const OLD_MAX_SUPPLY: u64 = 10_000_000;
 
 /// Who gets the creation and sale fees, and what creating costs, from one block on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +82,14 @@ pub struct ChainConfig {
     pub sale_fee_bps: u64,
     /// What a buyer pays to reserve an NFT, so blocking sales isn't free.
     pub hold_fee_bps: u64,
-    /// HiveDEX tokens that NFTs can be priced in, and their decimals. After launch, a change here
-    /// needs an activation block, like any other rule.
+    /// Templates, prices in any HiveDEX token, and each creator's choice of currencies start here.
+    pub v2_block: u64,
+    /// Collections with no limit, or one over 10,000,000, start here.
+    pub v3_block: u64,
+    /// The only tokens accepted before `v2_block`, and their decimals.
     pub tokens: Vec<(String, u8)>,
+    /// What making a template costs, shared like the creation fee.
+    pub template_fee_raw: u64,
     /// Reserving an NFT that's priced in a token costs this much HIVE.
     pub token_hold_fee_raw: u64,
 }
@@ -85,7 +107,10 @@ impl ChainConfig {
             }],
             sale_fee_bps: 100,      // 1%
             hold_fee_bps: 10,       // 0.1%
-            tokens: vec![("HASHSCORE".into(), 6), ("SWAP".into(), 8)],
+            v2_block: 0,
+            v3_block: 0,
+            tokens: vec![],
+            template_fee_raw: 10,   // 0.010 HIVE
             token_hold_fee_raw: 10, // 0.010 HIVE
         }
     }
@@ -99,7 +124,14 @@ impl ChainConfig {
             ..real.fees[0].clone()
         };
         let first = FeeRule { from_block: 0, partner: None, create_fee_raw: 1, ..shared.clone() };
-        Self { id: "hivedex-nft-test".into(), fees: vec![first, shared], ..real }
+        Self {
+            id: "hivedex-nft-test".into(),
+            fees: vec![first, shared],
+            v2_block: TEST_V2_BLOCK,
+            v3_block: TEST_V3_BLOCK,
+            tokens: vec![("HASHSCORE".into(), 6), ("SWAP".into(), 8)],
+            ..real
+        }
     }
 
     pub fn fee_rule(&self, block_num: u64) -> &FeeRule {
@@ -115,9 +147,12 @@ impl ChainConfig {
         ((price.raw * self.hold_fee_bps).div_ceil(10_000).max(1), &price.currency)
     }
 
-    fn accepts(&self, price: &Price) -> bool {
-        let token = |(name, decimals): &(String, u8)| *name == price.currency && *decimals == price.decimals;
-        !price.is_token() || self.tokens.iter().any(token)
+    /// How many decimals a token has. `None` if it can't be used here.
+    fn decimals(&self, block_num: u64, symbol: &str, ledger: &dyn TokenLedger) -> Result<Option<u8>, ChainError> {
+        if block_num >= self.v2_block {
+            return ledger.decimals(block_num, symbol);
+        }
+        Ok(self.tokens.iter().find(|(name, _)| name == symbol).map(|(_, decimals)| *decimals))
     }
 }
 
@@ -126,7 +161,8 @@ pub struct Collection {
     pub code: String,
     pub creator: String,
     pub metadata: TokenMetadata,
-    pub max_supply: u64,
+    /// `None` means no limit.
+    pub max_supply: Option<u64>,
     /// How many were ever minted, which is also the newest NFT's number.
     pub minted: u64,
     pub burned: u64,
@@ -134,6 +170,28 @@ pub struct Collection {
     pub minting_closed: bool,
     pub minters: BTreeSet<String>,
     pub fields: BTreeMap<String, FieldDef>,
+    pub created_block: u64,
+    /// How many templates were ever made, which is also the newest one's number.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub templates: u64,
+    /// What its NFTs can be sold for. `None` means HIVE, HBD and every HiveDEX token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currencies: Option<BTreeSet<String>>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A card that was set up once. The design can't change after the first copy is minted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub code: String,
+    pub id: u64,
+    #[serde(flatten)]
+    pub design: Design,
+    /// How many copies were ever minted, which is also the newest copy's number.
+    pub minted: u64,
     pub created_block: u64,
 }
 
@@ -147,6 +205,13 @@ pub struct Nft {
     pub image_sha256: String,
     pub fields: Fields,
     pub minted_block: u64,
+    /// The template it's a copy of. The name, image and any fields it doesn't have itself are then
+    /// kept there, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<u64>,
+    /// Which copy it is, counting from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<u64>,
 }
 
 /// An NFT that is for sale. It can't be sent or burned until it's sold or unlisted.
@@ -175,11 +240,14 @@ impl Listing {
     }
 }
 
-/// An NFT, with its listing if it's for sale.
+/// An NFT with everything its template gives it, and its listing if it's for sale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftView {
     #[serde(flatten)]
     pub nft: Nft,
+    /// The most copies its template allows, if it has a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_copies: Option<u64>,
     pub listing: Option<Listing>,
 }
 
@@ -271,6 +339,9 @@ fn nft_key(code: &str, id: u64) -> String {
 fn sale_key(code: &str, id: u64) -> String {
     format!("s/{code}/{id:010}")
 }
+fn template_key(code: &str, id: u64) -> String {
+    format!("t/{code}/{id:010}")
+}
 fn owner_key(owner: &str, code: &str, id: u64) -> String {
     format!("o/{owner}/{code}/{id:010}")
 }
@@ -283,6 +354,27 @@ impl Collection {
         require(self.fields.len() < MAX_FIELDS, "at most 32 fields")?;
         self.fields.insert(name.to_string(), def.clone());
         Ok(())
+    }
+
+    fn check_currency(&self, currency: &str) -> Outcome {
+        let ok = self.currencies.as_ref().is_none_or(|all| all.contains(currency));
+        require(ok, "the collection's creator doesn't accept that currency")
+    }
+
+    /// A design this collection can have.
+    fn check_design(&self, design: &Design) -> Outcome {
+        for (name, value) in &design.fields {
+            self.check_field(name, value)?;
+        }
+        let fits = design.max_copies.is_none_or(|max| max <= self.max_supply.unwrap_or(MAX_COLLECTION_SUPPLY));
+        require(fits, "the limit is over the collection's maximum supply")
+    }
+
+    fn check_minter(&self, sender: &AccountName, count: u64) -> Outcome {
+        let allowed = self.creator == sender.as_str() || self.minters.contains(sender.as_str());
+        require(allowed, "you can't mint in this collection")?;
+        require(!self.minting_closed, "minting is closed for good")?;
+        require(self.max_supply.is_none_or(|max| self.minted + count <= max), "that would go over the maximum supply")
     }
 
     fn check_field(&self, name: &str, value: &FieldValue) -> Outcome<&FieldDef> {
@@ -298,6 +390,7 @@ impl Collection {
 /// One action's changes, held back until the whole action is known to be good.
 struct Draft<'a, 'txn> {
     state: &'a Table<'txn, &'static str, &'static [u8]>,
+    ledger: &'a dyn TokenLedger,
     changes: BTreeMap<String, Option<Vec<u8>>>,
 }
 
@@ -328,6 +421,14 @@ impl Draft<'_, '_> {
         let c = self.collection(code)?;
         require(c.creator == sender.as_str(), "only the collection's creator can do this")?;
         Ok(c)
+    }
+
+    fn template(&self, code: &Symbol, id: u64) -> Outcome<Template> {
+        self.get(&template_key(code.as_str(), id))?.ok_or(Fail::Refused("no such template"))
+    }
+
+    fn put_template(&mut self, t: &Template) -> Outcome {
+        self.put(template_key(&t.code, t.id), t)
     }
 
     fn own_nft(&self, r: &NftRef, sender: &AccountName) -> Outcome<Nft> {
@@ -382,6 +483,7 @@ impl Draft<'_, '_> {
                 "the reservation fee is too low",
             )?;
             let c = self.collection(&r.code)?;
+            c.check_currency(&price.currency)?;
             let fee = price.raw * cfg.sale_fee_bps / 10_000;
             let royalty = price.raw * u64::from(c.royalty_bps) / 10_000;
             let mut payments = BTreeMap::new();
@@ -457,9 +559,22 @@ impl Draft<'_, '_> {
         })())
     }
 
+    /// `ID:template:CODE`, paid in the same transaction. Each template made there needs its own fee.
+    fn template_fee(&self, cfg: &ChainConfig, block_num: u64, paid: &Payment, sender: &str, made: u64) -> Outcome {
+        for (to, due) in cfg.fee_rule(block_num).split(cfg.template_fee_raw) {
+            // Nobody has to pay themselves.
+            let ok = paid.to(to) >= u128::from(due * (made + 1)) || to == sender;
+            require(ok, "the template fee is missing or too low")?;
+        }
+        require(paid.shares.is_empty() || paid.currency == Some("HIVE"), "the template fee must be paid in HIVE")
+    }
+
     fn run(&mut self, cfg: &ChainConfig, block_num: u64, sender: &AccountName, op: &NftOp) -> Outcome {
+        require(!op.is_v2() || block_num >= cfg.v2_block, "that isn't switched on yet")?;
         match op {
             NftOp::Create { code, max_supply, royalty_bps, metadata, fields } => {
+                let ok = block_num >= cfg.v3_block || max_supply.is_some_and(|max| max <= OLD_MAX_SUPPLY);
+                require(ok, "the maximum supply must be 1 to 10,000,000 for now")?;
                 let key = format!("r/{code}");
                 let paid = self.get::<Reservation>(&key)?.is_some_and(|r| {
                     r.account == sender.as_str() && r.last_block >= block_num
@@ -478,6 +593,8 @@ impl Draft<'_, '_> {
                     minters: BTreeSet::new(),
                     fields: BTreeMap::new(),
                     created_block: block_num,
+                    templates: 0,
+                    currencies: None,
                 };
                 for (name, def) in fields {
                     c.add_field(name, def)?;
@@ -492,9 +609,9 @@ impl Draft<'_, '_> {
             NftOp::LowerLimits { code, max_supply, royalty_bps } => {
                 let mut c = self.own_collection(code, sender)?;
                 if let Some(max) = *max_supply {
-                    require(max <= c.max_supply, "the maximum supply can't go up")?;
+                    require(max <= c.max_supply.unwrap_or(MAX_COLLECTION_SUPPLY), "the maximum supply can't go up")?;
                     require(max >= c.minted.max(1), "more than that are already minted")?;
-                    c.max_supply = max;
+                    c.max_supply = Some(max);
                 }
                 if let Some(bps) = *royalty_bps {
                     require(bps <= c.royalty_bps, "the royalty can't go up")?;
@@ -519,15 +636,7 @@ impl Draft<'_, '_> {
             }
             NftOp::Mint { code, items } => {
                 let mut c = self.collection(code)?;
-                require(
-                    c.creator == sender.as_str() || c.minters.contains(sender.as_str()),
-                    "you can't mint in this collection",
-                )?;
-                require(!c.minting_closed, "minting is closed for good")?;
-                require(
-                    c.minted + items.len() as u64 <= c.max_supply,
-                    "that would go over the maximum supply",
-                )?;
+                c.check_minter(sender, items.len() as u64)?;
                 for item in items {
                     for (name, value) in &item.fields {
                         c.check_field(name, value)?;
@@ -542,10 +651,88 @@ impl Draft<'_, '_> {
                         image_sha256: item.image_sha256.clone(),
                         fields: item.fields.clone(),
                         minted_block: block_num,
+                        template: None,
+                        copy: None,
                     };
                     self.put(owner_key(&nft.owner, &nft.code, nft.id), &())?;
                     self.put(nft_key(&nft.code, nft.id), &nft)?;
                 }
+                self.put_collection(&c)
+            }
+            NftOp::CreateTemplate { code, design } => {
+                let mut c = self.own_collection(code, sender)?;
+                require(!c.minting_closed, "minting is closed for good")?;
+                require(c.templates < MAX_TEMPLATES, "at most 100,000 templates")?;
+                c.check_design(design)?;
+                c.templates += 1;
+                self.put_template(&Template {
+                    code: c.code.clone(),
+                    id: c.templates,
+                    design: design.clone(),
+                    minted: 0,
+                    created_block: block_num,
+                })?;
+                self.put_collection(&c)
+            }
+            NftOp::SetTemplate { code, template, design } => {
+                let c = self.own_collection(code, sender)?;
+                let mut t = self.template(code, *template)?;
+                require(t.minted == 0, "it can't change after the first copy is minted")?;
+                c.check_design(design)?;
+                t.design = design.clone();
+                self.put_template(&t)
+            }
+            NftOp::LimitTemplate { code, template, max_copies } => {
+                let c = self.own_collection(code, sender)?;
+                let mut t = self.template(code, *template)?;
+                let now = t.design.max_copies.or(c.max_supply).unwrap_or(MAX_COLLECTION_SUPPLY);
+                require(*max_copies <= now, "the limit can't go up")?;
+                require(*max_copies >= t.minted, "more copies than that are already minted")?;
+                t.design.max_copies = Some(*max_copies);
+                self.put_template(&t)
+            }
+            NftOp::MintTemplate { code, template, items } => {
+                let mut c = self.collection(code)?;
+                let count = items.iter().map(|i| i.copies).sum::<u64>();
+                c.check_minter(sender, count)?;
+                let mut t = self.template(code, *template)?;
+                let fits = t.design.max_copies.is_none_or(|max| t.minted + count <= max);
+                require(fits, "that would go over the template's limit")?;
+                for item in items {
+                    for (name, value) in &item.fields {
+                        let def = c.check_field(name, value)?;
+                        let fixed = def.permanent && t.design.fields.contains_key(name);
+                        require(!fixed, "the template already fills in that permanent field")?;
+                    }
+                    for _ in 0..item.copies {
+                        c.minted += 1;
+                        t.minted += 1;
+                        let nft = Nft {
+                            code: c.code.clone(),
+                            id: c.minted,
+                            owner: item.to.to_string(),
+                            name: String::new(),
+                            image: String::new(),
+                            image_sha256: String::new(),
+                            fields: item.fields.clone(),
+                            minted_block: block_num,
+                            template: Some(t.id),
+                            copy: Some(t.minted),
+                        };
+                        self.put(owner_key(&nft.owner, &nft.code, nft.id), &())?;
+                        self.put(nft_key(&nft.code, nft.id), &nft)?;
+                    }
+                }
+                self.put_template(&t)?;
+                self.put_collection(&c)
+            }
+            NftOp::SetCurrencies { code, currencies } => {
+                let mut c = self.own_collection(code, sender)?;
+                for name in currencies.iter().flatten().filter(|n| *n != "HIVE" && *n != "HBD") {
+                    let exists = cfg.decimals(block_num, name, self.ledger)?.is_some();
+                    require(exists, "there's no such token on HiveDEX")?;
+                }
+                c.currencies = currencies.clone();
                 self.put_collection(&c)
             }
             NftOp::Transfer { nfts, to, .. } => {
@@ -557,9 +744,13 @@ impl Draft<'_, '_> {
                 Ok(())
             }
             NftOp::List { nfts, price } => {
-                require(cfg.accepts(price), "that token, or its decimals, isn't accepted here")?;
+                if price.is_token() {
+                    let decimals = cfg.decimals(block_num, &price.currency, self.ledger)?;
+                    require(decimals == Some(price.decimals), "that token, or its decimals, isn't accepted here")?;
+                }
                 for r in nfts {
                     let nft = self.own_nft(r, sender)?;
+                    self.collection(&r.code)?.check_currency(&price.currency)?;
                     let old = self.listing(&nft.code, nft.id)?;
                     require(!old.is_some_and(|l| l.held(block_num)), "someone is buying it right now")?;
                     self.put(sale_key(&nft.code, nft.id), &Listing {
@@ -610,6 +801,7 @@ impl Draft<'_, '_> {
                 for edit in nfts {
                     let key = nft_key(code.as_str(), edit.id);
                     let mut nft: Nft = self.get(&key)?.ok_or(Fail::Refused("no such NFT"))?;
+                    let design = nft.template.map(|id| self.template(code, id)).transpose()?.map(|t| t.design);
                     for (name, value) in &edit.fields {
                         let def = c.check_field(name, value)?;
                         require(
@@ -617,7 +809,9 @@ impl Draft<'_, '_> {
                             "you can't edit that field",
                         )?;
                         require(
-                            !(def.permanent && nft.fields.contains_key(name)),
+                            !(def.permanent
+                                && (nft.fields.contains_key(name)
+                                    || design.as_ref().is_some_and(|d| d.fields.contains_key(name)))),
                             "that field is permanent",
                         )?;
                         nft.fields.insert(name.clone(), value.clone());
@@ -693,6 +887,11 @@ fn same_payment<'a>(tx: &'a HiveTransaction, t: &L1TransferOp) -> Vec<&'a L1Tran
     transfers(tx).filter(|o| o.from == t.from && o.memo == t.memo).collect()
 }
 
+fn template_fees<'a>(chain_id: &str, tx: &'a HiveTransaction, from: &str, code: &str) -> Vec<&'a L1TransferOp> {
+    let memo = format!("{chain_id}:template:{code}");
+    transfers(tx).filter(|t| t.from == from && t.memo == memo).collect()
+}
+
 fn payments_for<'a>(chain_id: &str, tx: &'a HiveTransaction, nft: &str) -> Vec<&'a L1TransferOp> {
     transfers(tx).filter(|t| buy_memo(chain_id, t) == Some(nft)).collect()
 }
@@ -702,6 +901,8 @@ fn payments_for<'a>(chain_id: &str, tx: &'a HiveTransaction, nft: &str) -> Vec<&
 pub trait TokenLedger {
     /// `ChainError::LedgerBehind` if it hasn't got to that block yet. The NFT block then waits.
     fn went_through(&self, block_num: u64, tx_id: &str, op_index: u32) -> Result<bool, ChainError>;
+    /// How many decimals a token has, or `None` if it wasn't created before this block.
+    fn decimals(&self, block_num: u64, symbol: &str) -> Result<Option<u8>, ChainError>;
 }
 
 /// For a chain without tokens.
@@ -709,6 +910,9 @@ pub struct NoTokens;
 impl TokenLedger for NoTokens {
     fn went_through(&self, block_num: u64, _: &str, _: u32) -> Result<bool, ChainError> {
         Err(ChainError::LedgerBehind(block_num))
+    }
+    fn decimals(&self, _: u64, _: &str) -> Result<Option<u8>, ChainError> {
+        Ok(None)
     }
 }
 
@@ -722,7 +926,7 @@ fn changed_nfts(changes: &BTreeMap<String, Option<Vec<u8>>>) -> Vec<String> {
     nfts.into_iter().map(|(code, id)| format!("{code}/{id}")).collect()
 }
 
-fn hash_part(h: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn hash_part(h: &mut blake3::Hasher, bytes: &[u8]) {
     h.update(&(bytes.len() as u64).to_be_bytes());
     h.update(bytes);
 }
@@ -734,14 +938,21 @@ fn last_block(
     Ok(stored.map(|v| serde_json::from_slice(v.value())).transpose()?)
 }
 
-fn is_old_format(db: &Database) -> Result<bool, ChainError> {
+/// Whether the file has to be thrown away and the chain read again from the start: the history has
+/// another shape, or this node passed a block that changed the rules before it knew the new ones.
+fn is_outdated(db: &Database, cfg: &ChainConfig) -> Result<bool, ChainError> {
     let read = db.begin_read()?;
     let meta = match read.open_table(META) {
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
         other => other?,
     };
     let format = meta.get("format")?;
-    Ok(format.is_none_or(|f| f.value() != FORMAT.as_bytes()))
+    let knew = meta.get("rules")?.map_or(b'1', |r| r.value().first().copied().unwrap_or(b'1'));
+    let last = last_block(&meta)?.map(|(num, _)| num);
+    let missed = [(b'2', cfg.v2_block), (b'3', cfg.v3_block)]
+        .iter()
+        .any(|(rules, from)| knew < *rules && last.is_some_and(|num| num >= *from));
+    Ok(missed || format.is_none_or(|f| f.value() != FORMAT.as_bytes()))
 }
 
 pub struct NftChain {
@@ -754,7 +965,7 @@ impl NftChain {
         // redb would otherwise use up to 1 GB of memory as a cache.
         let open = || Database::builder().set_cache_size(16 << 20).create(&path);
         let mut db = open()?;
-        if is_old_format(&db)? {
+        if is_outdated(&db, &cfg)? {
             drop(db);
             std::fs::remove_file(&path).map_err(|e| ChainError::Storage(e.to_string()))?;
             db = open()?;
@@ -766,7 +977,9 @@ impl NftChain {
             w.open_table(ROOTS)?;
             w.open_table(ACTIVITY)?;
             w.open_table(LOOKUP)?;
+            w.open_table(NODES)?;
             meta.insert("format", FORMAT.as_bytes())?;
+            meta.insert("rules", RULES.as_bytes())?;
             let identity = format!("{}@{}", cfg.id, cfg.start_block);
             let stored = meta.get("identity")?.map(|v| v.value().to_vec());
             match stored {
@@ -791,6 +1004,7 @@ impl NftChain {
             let mut roots = w.open_table(ROOTS)?;
             let mut activity = w.open_table(ACTIVITY)?;
             let mut lookup = w.open_table(LOOKUP)?;
+            let mut nodes = w.open_table(NODES)?;
 
             let last = last_block(&meta)?;
             let expected = last.as_ref().map_or(self.cfg.start_block, |(n, _)| n + 1);
@@ -812,8 +1026,10 @@ impl NftChain {
             let mut next_activity = activity.last()?.map_or(0, |(k, _)| k.value() + 1);
             for tx in &block.transactions {
                 let mut bought = BTreeSet::new();
+                let mut templates_made: BTreeMap<String, u64> = BTreeMap::new();
                 for (op_index, op) in tx.operations.iter().enumerate() {
-                    let mut draft = Draft { state: &state, changes: BTreeMap::new() };
+                    let mut draft = Draft { state: &state, ledger: tokens, changes: BTreeMap::new() };
+                    let mut counts = true; // whether it's part of the ledger and its fingerprint
                     let (account, kind, paid, details, outcome) = match op {
                         HiveOperation::Transfer(t) => {
                             let (kind, transfers, outcome) = if let Some(nft) = buy_memo(&self.cfg.id, t) {
@@ -865,6 +1081,34 @@ impl NftChain {
                             let details = Some(payment.details(&memo));
                             (sender.to_string(), "nft.buy", paid, details, outcome)
                         }
+                        HiveOperation::CustomJson(cj) if parse_node_op(&self.cfg.id, cj).is_some() => {
+                            counts = false;
+                            match parse_node_op(&self.cfg.id, cj) {
+                                Some(Ok((sender, op))) => {
+                                    let account = sender.to_string();
+                                    let details = Some(serde_json::to_value(&op)?);
+                                    let kind = op.kind();
+                                    match op {
+                                        NodeOp::Announce { name, url, region } => {
+                                            let block_num = block.block_num;
+                                            let account = account.clone();
+                                            let entry = NodeEntry { account, name, url, region, block_num };
+                                            nodes.insert(sender.as_str(), serde_json::to_vec(&entry)?.as_slice())?;
+                                        }
+                                        NodeOp::Remove {} => {
+                                            nodes.remove(sender.as_str())?;
+                                        }
+                                    }
+                                    (account, kind, None, details, Ok(()))
+                                }
+                                Some(Err(why)) => {
+                                    let signer = cj.required_posting_auths.first().or(cj.required_auths.first());
+                                    let account = signer.cloned().unwrap_or_default();
+                                    (account, "node.announce", None, None, Err(Fail::Refused(why)))
+                                }
+                                None => continue,
+                            }
+                        }
                         HiveOperation::CustomJson(cj) => match parse_nft_op(&self.cfg.id, cj) {
                             None => continue,
                             Some(Err(why)) => {
@@ -874,9 +1118,20 @@ impl NftChain {
                                 (account, "invalid", None, None, Err(Fail::Refused(why)))
                             }
                             Some(Ok((sender, op))) => {
-                                let o = draft.run(&self.cfg, block.block_num, &sender, &op);
+                                let mut paid = None;
+                                let mut o = draft.run(&self.cfg, block.block_num, &sender, &op);
+                                if let (Ok(()), NftOp::CreateTemplate { code, .. }) = (&o, &op) {
+                                    let fees = template_fees(&self.cfg.id, tx, sender.as_str(), code.as_str());
+                                    let fees = Payment::of(&fees);
+                                    let made = templates_made.entry(code.to_string()).or_insert(0);
+                                    o = draft.template_fee(&self.cfg, block.block_num, &fees, sender.as_str(), *made);
+                                    if o.is_ok() {
+                                        *made += 1;
+                                        paid = Some((self.cfg.template_fee_raw, "HIVE".to_string()));
+                                    }
+                                }
                                 let details = Some(serde_json::to_value(&op)?);
-                                (sender.to_string(), op.kind(), None, details, o)
+                                (sender.to_string(), op.kind(), paid, details, o)
                             }
                         },
                         _ => continue,
@@ -885,6 +1140,7 @@ impl NftChain {
                     let error = match outcome {
                         Err(Fail::Fault(e)) => return Err(e),
                         Err(Fail::Refused(why)) => Some(why.to_string()),
+                        Ok(()) if !counts => None,
                         Ok(()) => {
                             h.update(&(changes.len() as u64).to_be_bytes());
                             for (key, value) in &changes {
@@ -911,7 +1167,7 @@ impl NftChain {
                             let mut parts = key.split('/');
                             match (parts.next(), parts.next()) {
                                 (Some("o"), Some(owner)) => finds.push(format!("account/{owner}")),
-                                (Some("c" | "n" | "s"), Some(code)) => finds.push(format!("code/{code}")),
+                                (Some("c" | "n" | "s" | "t"), Some(code)) => finds.push(format!("code/{code}")),
                                 _ => {}
                             }
                         }
@@ -958,12 +1214,31 @@ impl NftChain {
 
     pub fn nft(&self, code: &str, id: u64) -> Result<Option<NftView>, ChainError> {
         let nft = self.read(&nft_key(code, id))?;
-        nft.map(|nft| self.with_listing(nft)).transpose()
+        nft.map(|nft| self.view(nft)).transpose()
     }
 
-    fn with_listing(&self, nft: Nft) -> Result<NftView, ChainError> {
+    fn view(&self, mut nft: Nft) -> Result<NftView, ChainError> {
         let listing = self.read(&sale_key(&nft.code, nft.id))?;
-        Ok(NftView { nft, listing })
+        let mut max_copies = None;
+        if let Some(t) = nft.template.map(|id| self.template(&nft.code, id)).transpose()?.flatten() {
+            max_copies = t.design.max_copies;
+            nft.name = t.design.name;
+            nft.image = t.design.image;
+            nft.image_sha256 = t.design.image_sha256;
+            for (name, value) in t.design.fields {
+                nft.fields.entry(name).or_insert(value);
+            }
+        }
+        Ok(NftView { nft, max_copies, listing })
+    }
+
+    pub fn template(&self, code: &str, id: u64) -> Result<Option<Template>, ChainError> {
+        self.read(&template_key(code, id))
+    }
+
+    /// In number order, starting after `after` (0 for the first page).
+    pub fn templates(&self, code: &str, after: u64, limit: usize) -> Result<Vec<Template>, ChainError> {
+        self.list(&format!("t/{code}/"), &format!("{after:010}"), limit)
     }
 
     /// What an account owns, starting after `after`, which is `CODE/ID` (empty for the first page).
@@ -983,7 +1258,7 @@ impl NftChain {
             }
             if key.value() != start {
                 if let Some(v) = state.get(format!("n/{rest}").as_str())? {
-                    owned.push(self.with_listing(serde_json::from_slice(v.value())?)?);
+                    owned.push(self.view(serde_json::from_slice(v.value())?)?);
                 }
             }
         }
@@ -1036,7 +1311,7 @@ impl NftChain {
     /// In number order, starting after `after` (0 for the first page).
     pub fn nfts(&self, code: &str, after: u64, limit: usize) -> Result<Vec<NftView>, ChainError> {
         let nfts: Vec<Nft> = self.list(&format!("n/{code}/"), &format!("{after:010}"), limit)?;
-        nfts.into_iter().map(|nft| self.with_listing(nft)).collect()
+        nfts.into_iter().map(|nft| self.view(nft)).collect()
     }
 
     /// What's for sale, and how many that is in all. Sorting looks at every match, which is fine
@@ -1060,9 +1335,7 @@ impl NftChain {
         let total = all.len();
         let mut page = Vec::new();
         for l in all.into_iter().skip(offset).take(limit) {
-            if let Some(nft) = self.read(&nft_key(&l.code, l.id))? {
-                page.push(NftView { nft, listing: Some(l) });
-            }
+            page.extend(self.nft(&l.code, l.id)?);
         }
         Ok((page, total))
     }
@@ -1091,6 +1364,30 @@ impl NftChain {
             }
         }
         Ok(found)
+    }
+
+    /// Everyone who runs a node, longest on the list first.
+    pub fn nodes(&self) -> Result<Vec<NodeEntry>, ChainError> {
+        let nodes = self.db.begin_read()?.open_table(NODES)?;
+        let mut all = vec![];
+        for entry in nodes.iter()? {
+            all.push(serde_json::from_slice::<NodeEntry>(entry?.1.value())?);
+        }
+        all.sort_by(|a, b| (a.block_num, &a.account).cmp(&(b.block_num, &b.account)));
+        Ok(all)
+    }
+
+    /// Writes the whole ledger as it is right now. `None` before the first block.
+    pub fn write_archive(&self, to: impl std::io::Write) -> Result<Option<ArchiveInfo>, ChainError> {
+        let read = self.db.begin_read()?;
+        let Some((block, _)) = last_block(&read.open_table(META)?)? else { return Ok(None) };
+        let root = read.open_table(ROOTS)?.get(block)?.map(|r| hex::encode(r.value())).unwrap_or_default();
+        let mut out = ArchiveWriter::new(to, &self.cfg.id, block, root)?;
+        for entry in read.open_table(STATE)?.iter()? {
+            let (key, value) = entry?;
+            out.add(key.value(), value.value())?;
+        }
+        out.finish().map(Some)
     }
 
     /// One fingerprint of every collection, NFT and owner right now. This is what people would

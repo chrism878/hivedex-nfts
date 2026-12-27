@@ -2,7 +2,7 @@ use hivedex_protocol::{AccountName, CustomJsonOp, L1Asset, Symbol, TokenMetadata
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_COLLECTION_SUPPLY: u64 = 10_000_000;
+pub const MAX_COLLECTION_SUPPLY: u64 = 1_000_000_000;
 pub const MAX_ROYALTY_BPS: u16 = 1_000; // 10%
 /// Most NFTs in one action. Hive's 8 KB limit can be reached first when minting.
 pub const MAX_BATCH: usize = 50;
@@ -15,6 +15,9 @@ pub const MAX_PRICE_RAW: u64 = 1_000_000_000_000;
 /// Largest whole number that JavaScript also reads exactly.
 pub const MAX_NUMBER: i64 = 9_007_199_254_740_991;
 pub const MAX_MINTERS: usize = 20;
+/// Most currencies a creator can name. Naming none means all of them.
+pub const MAX_CURRENCIES: usize = 50;
+pub const MAX_TEMPLATES: u64 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,6 +139,38 @@ pub struct MintItem {
     pub fields: Fields,
 }
 
+/// What every copy made from a template has in common.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Design {
+    pub name: String,
+    /// `https://` or `ipfs://`
+    #[serde(default)]
+    pub image: String,
+    /// SHA-256 of the image file, so a swapped picture can be detected.
+    #[serde(default)]
+    pub image_sha256: String,
+    /// Permanent fields are the same on every copy. The others are where each copy starts.
+    #[serde(default)]
+    pub fields: Fields,
+    /// The most copies there can ever be. `None` leaves it to the collection's maximum supply.
+    #[serde(default)]
+    pub max_copies: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyItem {
+    pub to: AccountName,
+    #[serde(default = "one")]
+    pub copies: u64,
+    /// Fields the template leaves open, or different starting values for ones that aren't permanent.
+    #[serde(default)]
+    pub fields: Fields,
+}
+
+fn one() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NftRef {
     pub code: Symbol,
@@ -148,7 +183,9 @@ pub enum NftOp {
     #[serde(rename = "nft.create")]
     Create {
         code: Symbol,
-        max_supply: u64,
+        /// `null` means no limit. It has to be written out, so nobody leaves it off by accident.
+        #[serde(deserialize_with = "Option::deserialize")]
+        max_supply: Option<u64>,
         royalty_bps: u16,
         metadata: TokenMetadata,
         #[serde(default)]
@@ -205,6 +242,30 @@ pub enum NftOp {
     List { nfts: Vec<NftRef>, price: Price },
     #[serde(rename = "nft.unlist")]
     Unlist { nfts: Vec<NftRef> },
+    /// Which currencies this collection's NFTs can be sold for. `null` means HIVE, HBD and every
+    /// HiveDEX token, including ones created later.
+    #[serde(rename = "nft.set_currencies")]
+    SetCurrencies { code: Symbol, currencies: Option<BTreeSet<String>> },
+    /// Set a card up once, to mint copies of it by number. The fee is paid in the same transaction.
+    #[serde(rename = "nft.create_template")]
+    CreateTemplate {
+        code: Symbol,
+        #[serde(flatten)]
+        design: Design,
+    },
+    /// Replace a template that has no copies yet.
+    #[serde(rename = "nft.set_template")]
+    SetTemplate {
+        code: Symbol,
+        template: u64,
+        #[serde(flatten)]
+        design: Design,
+    },
+    /// Give a template a limit, or lower the one it has. It can't go up again.
+    #[serde(rename = "nft.limit_template")]
+    LimitTemplate { code: Symbol, template: u64, max_copies: u64 },
+    #[serde(rename = "nft.mint_template")]
+    MintTemplate { code: Symbol, template: u64, items: Vec<CopyItem> },
     /// The only action a Posting key can sign, so a game server doesn't need an Active key.
     #[serde(rename = "nft.set_fields")]
     SetFields { code: Symbol, nfts: Vec<FieldEdit> },
@@ -226,7 +287,21 @@ impl NftOp {
             NftOp::SetFields { .. } => "nft.set_fields",
             NftOp::AddField { .. } => "nft.add_field",
             NftOp::SetEditors { .. } => "nft.set_editors",
+            NftOp::SetCurrencies { .. } => "nft.set_currencies",
+            NftOp::CreateTemplate { .. } => "nft.create_template",
+            NftOp::SetTemplate { .. } => "nft.set_template",
+            NftOp::LimitTemplate { .. } => "nft.limit_template",
+            NftOp::MintTemplate { .. } => "nft.mint_template",
         }
+    }
+
+    /// Whether the action came with the second set of rules (`ChainConfig::v2_block`).
+    pub fn is_v2(&self) -> bool {
+        use NftOp::*;
+        matches!(
+            self,
+            SetCurrencies { .. } | CreateTemplate { .. } | SetTemplate { .. } | LimitTemplate { .. } | MintTemplate { .. }
+        )
     }
 
     /// Checks that need nothing but the action itself.
@@ -239,8 +314,8 @@ impl NftOp {
                 fields,
                 ..
             } => {
-                if !(1..=MAX_COLLECTION_SUPPLY).contains(max_supply) {
-                    return Err("max_supply must be 1 to 10,000,000");
+                if max_supply.is_some_and(|max| !(1..=MAX_COLLECTION_SUPPLY).contains(&max)) {
+                    return Err("max_supply must be 1 to 1,000,000,000, or null for no limit");
                 }
                 if *royalty_bps > MAX_ROYALTY_BPS {
                     return Err("royalty can't be over 10%");
@@ -266,22 +341,40 @@ impl NftOp {
                     if item.to.as_str() == "null" {
                         return Err("can't mint to @null");
                     }
-                    let shown = TokenMetadata {
-                        name: item.name.clone(),
-                        icon_url: item.image.clone(),
-                        ..Default::default()
-                    };
-                    if shown.validate().is_err() || shown.validate_v3().is_err() {
-                        return Err("invalid NFT name or image link");
-                    }
-                    let hash = &item.image_sha256;
-                    let hash_ok = hash.len() == 64
-                        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-                    if !hash.is_empty() && !hash_ok {
-                        return Err("image_sha256 must be 64 lowercase hex characters");
-                    }
+                    validate_look(&item.name, &item.image, &item.image_sha256)?;
                     validate_fields(&item.fields)
                 })
+            }
+            NftOp::SetCurrencies { currencies: Some(names), .. } => {
+                if names.is_empty() || names.len() > MAX_CURRENCIES {
+                    return Err("choose 1 to 50 currencies");
+                }
+                let known = |c: &String| c == "HIVE" || c == "HBD" || Symbol::parse(c).is_ok();
+                if !names.iter().all(known) {
+                    return Err("invalid currency name");
+                }
+                Ok(())
+            }
+            NftOp::CreateTemplate { design, .. } | NftOp::SetTemplate { design, .. } => {
+                if design.name.trim().is_empty() {
+                    return Err("the template needs a name");
+                }
+                if design.max_copies == Some(0) {
+                    return Err("the limit must be at least 1");
+                }
+                validate_look(&design.name, &design.image, &design.image_sha256)?;
+                validate_fields(&design.fields)
+            }
+            NftOp::LimitTemplate { max_copies: 0, .. } => Err("the limit must be at least 1"),
+            NftOp::MintTemplate { items, .. } => {
+                let copies = items.iter().fold(0u64, |sum, i| sum.saturating_add(i.copies));
+                if copies > MAX_BATCH as u64 || items.is_empty() || items.iter().any(|i| i.copies == 0) {
+                    return Err("mint 1 to 50 NFTs at a time");
+                }
+                if items.iter().any(|i| i.to.as_str() == "null") {
+                    return Err("can't mint to @null");
+                }
+                items.iter().try_for_each(|i| validate_fields(&i.fields))
             }
             NftOp::Transfer { nfts, to, memo } => {
                 if to.as_str() == "null" {
@@ -313,6 +406,18 @@ impl NftOp {
             _ => Ok(()),
         }
     }
+}
+
+fn validate_look(name: &str, image: &str, hash: &str) -> Result<(), &'static str> {
+    let shown = TokenMetadata { name: name.into(), icon_url: image.into(), ..Default::default() };
+    if shown.validate().is_err() || shown.validate_v3().is_err() {
+        return Err("invalid NFT name or image link");
+    }
+    let hash_ok = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !hash.is_empty() && !hash_ok {
+        return Err("image_sha256 must be 64 lowercase hex characters");
+    }
+    Ok(())
 }
 
 fn validate_metadata(m: &TokenMetadata) -> Result<(), &'static str> {
