@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 const START: u64 = 1_000;
 const FEES: &str = "hivedex.exchange";
-const PARTNER: &str = "hive-swap.com";
+const PARTNER: &str = "hivedex-nft-fees";
 
 /// A chain fed with made-up blocks. Also keeps the blocks, so a second node can replay them.
 struct Sim {
@@ -178,14 +178,30 @@ fn the_launch_fees_and_how_they_split() {
 }
 
 #[test]
-fn the_test_chain_shares_its_fees_from_a_set_block() {
+fn the_test_chain_costs_less_and_has_every_rule_from_its_first_block() {
     let cfg = ChainConfig::testnet(TEST_START_BLOCK);
-    let shares = |block| {
-        let rule = cfg.fee_rule(block);
-        rule.split(rule.create_fee_raw)
-    };
-    assert_eq!(shares(TEST_SHARED_FEES_BLOCK - 1), [(FEES, 1)]);
-    assert_eq!(shares(TEST_SHARED_FEES_BLOCK), [(FEES, 1), (PARTNER, 1)]);
+    let rule = cfg.fee_rule(TEST_START_BLOCK);
+    assert_eq!(rule.split(rule.create_fee_raw), [(FEES, 1), (PARTNER, 1)]);
+    assert!(cfg.v2_block <= TEST_START_BLOCK && cfg.v3_block <= TEST_START_BLOCK);
+}
+
+#[test]
+fn starting_the_chain_over_throws_the_old_ledger_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nft.redb");
+    let open = |start, id: &str| NftChain::open(&path, ChainConfig { id: id.into(), ..ChainConfig::testnet(start) });
+    let mut s = Sim::new();
+    s.ok(reserve("alice", "STAR"));
+    let old = open(START, "x").unwrap();
+    s.blocks.iter().for_each(|b| { old.apply_block(b, &NoTokens).unwrap(); });
+    assert!(old.synced_block().unwrap().is_some());
+    drop(old);
+    assert!(open(START + 500, "y").is_err(), "another chain's file is left alone");
+    assert!(open(START - 1, "x").is_err(), "an older program doesn't throw a newer ledger away");
+    let new = open(START + 500, "x").unwrap();
+    assert_eq!(new.synced_block().unwrap(), None);
+    drop(new);
+    assert!(open(START + 500, "x").is_ok());
 }
 
 #[test]
@@ -431,7 +447,8 @@ fn test_and_real_chains_ignore_each_other() {
     let mut s = Sim::with(ChainConfig::testnet(START));
     s.block([reserve("alice", "STAR"), vec![create("alice", "STAR", 10)]].concat());
     assert!(s.activity().is_empty());
-    s.ok(pay("alice", "hivedex.exchange", 1, L1Asset::Hive, "hivedex-nft-test:reserve:STAR"));
+    let half = |to| pay("alice", to, 1, L1Asset::Hive, "hivedex-nft-test:reserve:STAR");
+    s.ok(vec![half(FEES), half(PARTNER)]);
 
     let mut s = Sim::new();
     s.block(vec![pay("alice", "hivedex.exchange", 50_000, L1Asset::Hive, "hivedex-nft-test:reserve:STAR")]);
@@ -1207,4 +1224,111 @@ fn an_archive_holds_everything_and_shows_tampering() {
     let cut = &text[..text.trim_end().rfind('\n').unwrap()];
     assert!(check_archive(&pack(cut)[..]).is_err());
     assert!(check_archive(&file[..file.len() / 2]).is_err());
+}
+
+/* ---------- mint credits ---------- */
+
+fn credits(from: &str, raw: u128, code: &str) -> HiveOperation {
+    pay(from, PARTNER, raw, L1Asset::Hive, &format!("hivedex-nft:credits:{code}"))
+}
+/// alice has STAR, with no limit, and new collections start with only this many credits.
+fn with_credits(free_credits: u64) -> Sim {
+    let mut s = Sim::with(ChainConfig { free_credits, ..ChainConfig::mainnet(START) });
+    s.ok(reserve("alice", "STAR"));
+    s.ok(act("alice", json!({"op": "nft.create", "code": "STAR", "max_supply": null, "royalty_bps": 0, "metadata": {"name": "Rock Stars"},
+        "fields": {"type": {"type": "string"}, "level": {"type": "number"}}})));
+    s
+}
+fn left(s: &Sim) -> u64 {
+    s.chain.collection("STAR").unwrap().unwrap().credits
+}
+
+#[test]
+fn credits_cost_a_ten_thousandth_of_a_hive_and_new_collections_get_10_000() {
+    let mut s = Sim::star(10);
+    assert_eq!(left(&s), 10_000);
+    s.ok(credits("alice", 1, "STAR")); // 0.001 HIVE, the least Hive can send
+    assert_eq!(left(&s), 10_010);
+    s.ok(credits("alice", 1_000, "STAR")); // 1 HIVE
+    assert_eq!(left(&s), 20_010);
+    let last = s.activity().pop().unwrap();
+    assert_eq!((last.kind.as_str(), last.paid_raw, last.paid_in.as_deref()), ("nft.credits", Some(1_000), Some("HIVE")));
+}
+
+#[test]
+fn every_nft_uses_one_credit_however_it_is_minted() {
+    let mut s = with_credits(5);
+    s.ok(mint("alice", "STAR", &["bob", "carol"]));
+    assert_eq!(left(&s), 3);
+    s.ok(template("alice", json!({"max_copies": 9}))); // making a template uses none
+    assert_eq!(left(&s), 3);
+    s.no(copies("alice", 1, json!([{"to": "bob", "copies": 4}])), "not enough mint credits");
+    s.ok(copies("alice", 1, json!([{"to": "bob", "copies": 2}, {"to": "carol"}])));
+    assert_eq!(left(&s), 0);
+    s.no(mint("alice", "STAR", &["bob"]), "not enough mint credits");
+    s.ok(burn("bob", "STAR", &[1])); // burning gives nothing back
+    s.no(mint("alice", "STAR", &["bob"]), "not enough mint credits");
+    // Buying and minting works in one transaction, in that order only.
+    s.block(vec![mint("alice", "STAR", &["dave"]), credits("alice", 1, "STAR")]);
+    assert_eq!((left(&s), s.owned("dave").len()), (10, 0));
+    s.block(vec![credits("alice", 1, "STAR"), mint("alice", "STAR", &["dave"; 15])]);
+    assert_eq!((left(&s), s.owned("dave").len()), (5, 15));
+}
+
+#[test]
+fn credits_belong_to_the_collection() {
+    let mut s = with_credits(0);
+    s.ok(credits("bob", 1, "STAR")); // anyone can pay
+    s.no(mint("bob", "STAR", &["bob"]), "can't mint"); // which doesn't let them mint
+    s.ok(act("alice", json!({"op": "nft.set_minter", "code": "STAR", "account": "gamebot", "allowed": true})));
+    s.ok(mint("gamebot", "STAR", &["bob"]));
+    assert_eq!(left(&s), 9);
+    s.ok(reserve("bob", "ROCK"));
+    s.ok(create("bob", "ROCK", 5));
+    s.no(mint("bob", "ROCK", &["bob"]), "not enough mint credits"); // STAR's don't count
+}
+
+#[test]
+fn credits_cannot_be_had_for_less() {
+    let mut s = with_credits(0);
+    let memo = "hivedex-nft:credits:STAR";
+    s.no(pay("alice", PARTNER, 1_000, L1Asset::Hbd, memo), "in HIVE");
+    s.no(credits("alice", 0, "STAR"), "can't buy");
+    s.no(credits("alice", u128::MAX, "STAR"), "can't buy");
+    s.no(credits("alice", u128::from(u64::MAX / 10) + 1, "STAR"), "can't buy");
+    s.no(credits(PARTNER, 1_000, "STAR"), "from itself");
+    for code in ["ROCK", "star", "STAR ", ""] {
+        s.no(credits("alice", 1_000, code), "no such collection");
+    }
+    // Money sent anywhere else, or for the other chain, buys nothing.
+    s.block(vec![pay("alice", FEES, 1_000, L1Asset::Hive, memo), pay("alice", "mallory", 1_000, L1Asset::Hive, memo)]);
+    s.block(vec![pay("alice", PARTNER, 1_000, L1Asset::Hive, "hivedex-nft-test:credits:STAR")]);
+    assert_eq!(left(&s), 0);
+    // Nor does a creation or template fee count twice.
+    s.ok(template("alice", json!({})));
+    assert_eq!(left(&s), 0);
+    s.ok(act("alice", json!({"op": "nft.close_minting", "code": "STAR"})));
+    s.no(credits("alice", 1_000, "STAR"), "closed for good");
+}
+
+#[test]
+fn credits_always_add_up() {
+    // Whatever order things happen in: free + bought = minted + left.
+    let mut s = with_credits(7);
+    let mut bought = 0;
+    for n in 0..200u64 {
+        match n * 7919 % 5 {
+            0 => {
+                let raw = n % 3;
+                s.block(vec![credits("bob", raw.into(), "STAR")]);
+                bought += raw * 10;
+            }
+            1 | 2 => { s.block(vec![mint("alice", "STAR", &vec!["bob"; (n % 9 + 1) as usize])]); }
+            3 => { s.block(vec![burn("bob", "STAR", &[n / 2])]); }
+            _ => { s.block(vec![mint("mallory", "STAR", &["mallory"])]); }
+        }
+        let c = s.chain.collection("STAR").unwrap().unwrap();
+        assert_eq!(7 + bought, c.minted + c.credits);
+    }
+    assert!(s.chain.collection("STAR").unwrap().unwrap().minted > 100);
 }

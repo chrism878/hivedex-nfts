@@ -33,19 +33,10 @@ pub const HOLD_BLOCKS: u64 = 60;
 
 /// How long a paid collection code is held for the payer (about 50 minutes, as in HiveDEX).
 pub const RESERVATION_BLOCKS: u64 = 1_000;
-/// Where the test chain begins (about 1 AM Eastern, 2026-12-25). Every node must use the same one.
-pub const TEST_START_BLOCK: u64 = 112_825_000;
-/// From here the test chain shares its fees (about 4:35 AM Eastern, 2026-12-25).
-pub const TEST_SHARED_FEES_BLOCK: u64 = 112_829_200;
-
-/// From here the test chain has templates, prices in any HiveDEX token, and each creator's choice of
-/// currencies (about 5:50 PM Eastern, 2026-12-26).
-pub const TEST_V2_BLOCK: u64 = 112_874_000;
-
-/// From here the test chain has collections with no limit, or one over 10,000,000 (about 12:40 AM
-/// Eastern, 2026-12-27).
-pub const TEST_V3_BLOCK: u64 = 112_882_000;
-/// The highest maximum supply before that.
+/// Where the test chain begins (about 5:20 AM Eastern, 2026-12-29). Every node must use the same one.
+/// Earlier tests ran from block 112,825,000. A node that still has one throws it away.
+pub const TEST_START_BLOCK: u64 = 112_945_000;
+/// The highest maximum supply before `v3_block`.
 const OLD_MAX_SUPPLY: u64 = 10_000_000;
 
 /// Who gets the creation and sale fees, and what creating costs, from one block on.
@@ -54,7 +45,8 @@ pub struct FeeRule {
     pub from_block: u64,
     /// Gets half of the creation and sale fees, any amount too small to halve, and every reservation fee.
     pub account: String,
-    /// Gets the other half. `None` means `account` gets it all.
+    /// The pool for people who run nodes. Gets the other half, and everything paid for mint credits.
+    /// `None` means `account` gets it all.
     pub partner: Option<String>,
     pub create_fee_raw: u64,
 }
@@ -68,6 +60,11 @@ impl FeeRule {
             shares.push((partner, half));
         }
         shares
+    }
+
+    /// Who mint credits are paid to.
+    pub fn pool(&self) -> &str {
+        self.partner.as_deref().unwrap_or(&self.account)
     }
 }
 
@@ -92,6 +89,10 @@ pub struct ChainConfig {
     pub template_fee_raw: u64,
     /// Reserving an NFT that's priced in a token costs this much HIVE.
     pub token_hold_fee_raw: u64,
+    /// How many mint credits 0.001 HIVE buys, the least Hive can send. Minting one NFT uses one.
+    pub credits_per_raw: u64,
+    /// What every new collection starts with.
+    pub free_credits: u64,
 }
 
 impl ChainConfig {
@@ -102,8 +103,8 @@ impl ChainConfig {
             fees: vec![FeeRule {
                 from_block: 0,
                 account: "hivedex.exchange".into(),
-                partner: Some("hive-swap.com".into()), // where HiveDEX's own creation fee goes
-                create_fee_raw: 50_000,                // 50.000 HIVE
+                partner: Some("hivedex-nft-fees".into()),
+                create_fee_raw: 50_000, // 50.000 HIVE
             }],
             sale_fee_bps: 100,      // 1%
             hold_fee_bps: 10,       // 0.1%
@@ -112,23 +113,18 @@ impl ChainConfig {
             tokens: vec![],
             template_fee_raw: 10,   // 0.010 HIVE
             token_hold_fee_raw: 10, // 0.010 HIVE
+            credits_per_raw: 10,    // 0.0001 HIVE each
+            free_credits: 10_000,
         }
     }
 
     /// Same rules under a separate ID, with a token fee so trying it out is nearly free.
     pub fn testnet(start_block: u64) -> Self {
         let real = Self::mainnet(start_block);
-        let shared = FeeRule {
-            from_block: TEST_SHARED_FEES_BLOCK,
-            create_fee_raw: 2, // 0.002 HIVE, the least that can be halved
-            ..real.fees[0].clone()
-        };
-        let first = FeeRule { from_block: 0, partner: None, create_fee_raw: 1, ..shared.clone() };
+        let fees = vec![FeeRule { create_fee_raw: 2, ..real.fees[0].clone() }]; // 0.002 HIVE, the least that can be halved
         Self {
             id: "hivedex-nft-test".into(),
-            fees: vec![first, shared],
-            v2_block: TEST_V2_BLOCK,
-            v3_block: TEST_V3_BLOCK,
+            fees,
             tokens: vec![("HASHSCORE".into(), 6), ("SWAP".into(), 8)],
             ..real
         }
@@ -177,6 +173,9 @@ pub struct Collection {
     /// What its NFTs can be sold for. `None` means HIVE, HBD and every HiveDEX token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currencies: Option<BTreeSet<String>>,
+    /// How many more NFTs can be minted before someone has to buy credits.
+    #[serde(default)]
+    pub credits: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -370,11 +369,14 @@ impl Collection {
         require(fits, "the limit is over the collection's maximum supply")
     }
 
-    fn check_minter(&self, sender: &AccountName, count: u64) -> Outcome {
+    /// Whether the sender may mint this many, and takes the credits for them.
+    fn use_credits(&mut self, sender: &AccountName, count: u64) -> Outcome {
         let allowed = self.creator == sender.as_str() || self.minters.contains(sender.as_str());
         require(allowed, "you can't mint in this collection")?;
         require(!self.minting_closed, "minting is closed for good")?;
-        require(self.max_supply.is_none_or(|max| self.minted + count <= max), "that would go over the maximum supply")
+        require(self.max_supply.is_none_or(|max| self.minted + count <= max), "that would go over the maximum supply")?;
+        self.credits = self.credits.checked_sub(count).ok_or(Fail::Refused("not enough mint credits"))?;
+        Ok(())
     }
 
     fn check_field(&self, name: &str, value: &FieldValue) -> Outcome<&FieldDef> {
@@ -559,6 +561,28 @@ impl Draft<'_, '_> {
         })())
     }
 
+    /// `ID:credits:CODE`, paid to the pool in HIVE. Anyone can buy them for any collection. They belong to
+    /// the collection, and can't be sent on or paid back. `None` when the transfer isn't for this chain.
+    fn buy_credits(&mut self, cfg: &ChainConfig, block_num: u64, t: &L1TransferOp) -> Option<Outcome> {
+        let code = t.memo.strip_prefix(&cfg.id)?.strip_prefix(":credits:")?;
+        let pool = cfg.fee_rule(block_num).pool();
+        if t.to != pool {
+            return None;
+        }
+        Some((|| {
+            let code = Symbol::parse(code).ok().filter(|c| c.as_str() == code);
+            let code = code.ok_or(Fail::Refused("no such collection"))?;
+            require(currency_of(t.asset) == "HIVE", "credits must be paid for in HIVE")?;
+            require(t.from != pool, "the pool can't buy credits from itself")?;
+            let mut c = self.collection(&code)?;
+            require(!c.minting_closed, "minting is closed for good")?;
+            let bought = u64::try_from(t.amount_raw).ok().and_then(|raw| raw.checked_mul(cfg.credits_per_raw));
+            let bought = bought.filter(|n| *n > 0).ok_or(Fail::Refused("that amount can't buy credits"))?;
+            c.credits = c.credits.checked_add(bought).ok_or(Fail::Refused("that amount can't buy credits"))?;
+            self.put_collection(&c)
+        })())
+    }
+
     /// `ID:template:CODE`, paid in the same transaction. Each template made there needs its own fee.
     fn template_fee(&self, cfg: &ChainConfig, block_num: u64, paid: &Payment, sender: &str, made: u64) -> Outcome {
         for (to, due) in cfg.fee_rule(block_num).split(cfg.template_fee_raw) {
@@ -595,6 +619,7 @@ impl Draft<'_, '_> {
                     created_block: block_num,
                     templates: 0,
                     currencies: None,
+                    credits: cfg.free_credits,
                 };
                 for (name, def) in fields {
                     c.add_field(name, def)?;
@@ -636,7 +661,7 @@ impl Draft<'_, '_> {
             }
             NftOp::Mint { code, items } => {
                 let mut c = self.collection(code)?;
-                c.check_minter(sender, items.len() as u64)?;
+                c.use_credits(sender, items.len() as u64)?;
                 for item in items {
                     for (name, value) in &item.fields {
                         c.check_field(name, value)?;
@@ -694,7 +719,7 @@ impl Draft<'_, '_> {
             NftOp::MintTemplate { code, template, items } => {
                 let mut c = self.collection(code)?;
                 let count = items.iter().map(|i| i.copies).sum::<u64>();
-                c.check_minter(sender, count)?;
+                c.use_credits(sender, count)?;
                 let mut t = self.template(code, *template)?;
                 let fits = t.design.max_copies.is_none_or(|max| t.minted + count <= max);
                 require(fits, "that would go over the template's limit")?;
@@ -939,7 +964,8 @@ fn last_block(
 }
 
 /// Whether the file has to be thrown away and the chain read again from the start: the history has
-/// another shape, or this node passed a block that changed the rules before it knew the new ones.
+/// another shape, this node passed a block that changed the rules before it knew the new ones, or the
+/// chain was started over from a later block.
 fn is_outdated(db: &Database, cfg: &ChainConfig) -> Result<bool, ChainError> {
     let read = db.begin_read()?;
     let meta = match read.open_table(META) {
@@ -952,7 +978,11 @@ fn is_outdated(db: &Database, cfg: &ChainConfig) -> Result<bool, ChainError> {
     let missed = [(b'2', cfg.v2_block), (b'3', cfg.v3_block)]
         .iter()
         .any(|(rules, from)| knew < *rules && last.is_some_and(|num| num >= *from));
-    Ok(missed || format.is_none_or(|f| f.value() != FORMAT.as_bytes()))
+    let restarted = meta.get("identity")?.is_some_and(|v| {
+        let old = std::str::from_utf8(v.value()).ok().and_then(|v| v.rsplit_once('@'));
+        old.is_some_and(|(id, from)| id == cfg.id && from.parse::<u64>().is_ok_and(|from| from < cfg.start_block))
+    });
+    Ok(missed || restarted || format.is_none_or(|f| f.value() != FORMAT.as_bytes()))
 }
 
 pub struct NftChain {
@@ -1041,6 +1071,8 @@ impl NftChain {
                                 ("nft.buy", all, outcome)
                             } else if let Some(o) = draft.hold(&self.cfg, block.block_num, t) {
                                 ("nft.hold", vec![t], o)
+                            } else if let Some(o) = draft.buy_credits(&self.cfg, block.block_num, t) {
+                                ("nft.credits", vec![t], o)
                             } else {
                                 let all = same_payment(tx, t);
                                 match draft.reserve(&self.cfg, block.block_num, t, &Payment::of(&all)) {

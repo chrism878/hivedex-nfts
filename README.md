@@ -46,8 +46,8 @@ the node may stop and wait at the first sale paid in a token.
 | Update | `git fetch --depth 1 origin ready && git reset --hard FETCH_HEAD && docker compose up -d --build` |
 | Remove it and its data | `docker compose down -v` |
 
-If you installed it before December 27, 2026, please update. The rules changed at block 112,874,000, and an older version
-works out a different ledger from there. After updating, it reads the NFT chain again by itself.
+If you installed it before December 29, 2026, please update. The test chain started over at block 112,945,000 with new
+rules, and an older version works out a different ledger. After updating, it throws the old one away by itself.
 
 It checks its token ledger against `https://rpc.hive-swap.com` every minute. To use another HiveDEX node, put
 `HIVEDEX_RPC=https://your-node` in a file named `.env` and start it again.
@@ -60,9 +60,10 @@ It checks its token ledger against `https://rpc.hive-swap.com` every minute. To 
 | `src/chain.rs` | Applying blocks, ownership, fees, fingerprints |
 | `src/ledger.rs` | HiveDEX's token ledger, run inside this node to check token payments |
 | `src/main.rs` | The node: follows Hive and answers questions |
-| `src/nodes.rs`, `src/check.rs` | The list of nodes, and asking each one how it's doing |
+| `src/nodes.rs`, `src/check.rs`, `src/uptime.rs` | The list of nodes, and asking each one how it's doing |
 | `src/archive.rs` | The whole ledger in one file to download |
 | `src/guard.rs` | Limits for visitors from the internet |
+| `REVIEW.md` | For anyone checking the payment rules. Please do! |
 | `tests/` | Tests with made-up blocks. Token payments are tested against HiveDEX's real code |
 
 Run the tests with `cargo test`. The website isn't in this repository.
@@ -173,8 +174,18 @@ Like Hive Engine data properties. The creator sets them up for the whole collect
 
 A collection has a maximum supply, or none (`"max_supply": null`). One without a limit can be given one later with
 `nft.lower_limits`. After that it can only go down, never up or away. Leaving `max_supply` out of `nft.create` is
-refused. On the test chain this starts at block 112,882,000. Before that every collection needed a maximum of
-10,000,000 or less.
+refused.
+
+## Mint credits
+
+Minting one NFT uses one of the collection's credits, with or without a template. A new collection starts with 10,000.
+After that anyone can buy more for it: send HIVE to @hivedex-nft-fees with the memo `ID:credits:CODE`. Each 0.001 HIVE
+buys 10. Buying and minting can go in one transaction, in that order.
+
+- They belong to the collection, so its creator and approved minters share them. They can't be sent on or paid back.
+- Burning an NFT doesn't give its credit back.
+- A payment for a code that doesn't exist, in HBD, or after minting was closed is refused. The money has still moved, and
+  the refusal is on record, so it can be paid back by hand.
 
 ## Templates
 
@@ -211,9 +222,6 @@ but the node waits at the first block that holds a token payment. Every minute i
 and change it at any time. When one is removed, NFTs already listed in it can't be reserved until the owner lists them in
 another. A buyer who had already reserved one can still pay.
 
-Templates, any-token prices and choosing currencies start at block 112,874,000 on the test chain. Before that it took
-only HASHSCORE and SWAP. A node that updates later reads the NFT chain again from the start by itself.
-
 When HiveDEX changes its rules, update the `rev` of the `hivedex-*` lines in `Cargo.toml` before the change takes effect.
 
 Never pay before the node shows the reservation: a payment that doesn't match one has already gone to the seller.
@@ -223,21 +231,25 @@ The market gets 1%, shared as below, the creator gets the royalty, and the selle
 
 ## Who gets the fees
 
-| Fee | @hivedex.exchange | @hive-swap.com |
+| Fee | @hivedex.exchange | @hivedex-nft-fees |
 |---|---|---|
 | New collection, 50 HIVE | 25 | 25 |
 | 1% of each sale | half | half |
 | New template, 0.010 HIVE | 0.005 | 0.005 |
 | Reserving an NFT, 0.1% | all | |
+| Mint credits | | all |
 
 The payer pays each account directly, so nobody holds the other's money or has to pay it out later. When an amount
 can't be halved exactly, the odd smallest unit goes to @hivedex.exchange. An account never has to pay itself.
 
 Creating a collection takes one transaction with both transfers, each with the memo `ID:reserve:CODE`, to
-@hivedex.exchange and @hive-swap.com. `/health` shows the accounts and the creation fee that apply right now.
+@hivedex.exchange and @hivedex-nft-fees. `/health` shows the accounts and the creation fee that apply right now.
 
-The test chain (`hivedex-nft-test`) charges 0.002 HIVE to create a collection, and has shared its fees since block
-112,829,200. Before that it charged 0.001 HIVE, all to @hivedex.exchange.
+The test chain (`hivedex-nft-test`) charges 0.002 HIVE to create a collection.
+
+@hivedex-nft-fees is the pool for people who run nodes. Every node on the list is checked once a minute by the one at
+nft-rpc.hivedex.exchange. `/v1/nodes` says how many of the last 7 days' checks each one passed: up, level with Hive and with
+the same ledger. The pool is shared by hand with those that passed at least 95%. That isn't part of the rules nodes agree on.
 
 ## Changing the fees after launch
 

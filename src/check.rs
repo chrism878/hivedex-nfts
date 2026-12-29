@@ -34,6 +34,13 @@ pub struct Check {
     pub compared_block: Option<u64>,
 }
 
+impl Check {
+    /// Up, level with Hive, and with the same ledger as ours.
+    pub fn passed(&self) -> bool {
+        self.online && self.matches == Some(true) && self.blocks_behind.is_some_and(|b| b < 100)
+    }
+}
+
 /// Finds only public addresses, whatever a domain name points to.
 struct PublicOnly;
 impl Resolve for PublicOnly {
@@ -106,6 +113,15 @@ async fn check(app: &App, http: &reqwest::Client, url: &str) -> Check {
     out
 }
 
+/// Whether this server can't judge others right now: it has no news from Hive, is behind, or can't even
+/// reach its own public address.
+fn own_is_down(app: &App, has_address: bool, results: &BTreeMap<String, Check>) -> bool {
+    let hive = app.hive_block.load(Ordering::Relaxed);
+    let synced = app.chain.synced_block().ok().flatten().unwrap_or(0);
+    let heard = app.last_progress.lock().unwrap().is_some_and(|t| t.elapsed() < crate::SILENCE);
+    !heard || hive.saturating_sub(synced) > 20 || (has_address && !results.get(OURS).is_some_and(Check::passed))
+}
+
 /// Checks everyone forever, a few at a time.
 pub async fn watch(app: Arc<App>, own: Option<String>) {
     let Ok(http) = client() else { return };
@@ -123,6 +139,13 @@ pub async fn watch(app: Arc<App>, own: Option<String>) {
             while let Some(done) = set.join_next().await {
                 results.extend(done);
             }
+        }
+        // When the trouble is on our side, nobody else is marked down for it.
+        if !own_is_down(&app, own.is_some(), &results) {
+            let passed = results.iter().filter(|(name, _)| *name != OURS).map(|(name, c)| (name.as_str(), c.passed()));
+            let mut uptime = app.uptime.lock().unwrap();
+            uptime.record(crate::uptime::today(), passed);
+            uptime.save(&app.dir);
         }
         *app.checks.lock().unwrap() = Some((Instant::now(), results));
         tokio::time::sleep(EVERY).await;
@@ -155,6 +178,7 @@ mod tests {
             dir: dir.into(),
             public_url: None,
             checks: Default::default(),
+            uptime: Default::default(),
             downloads: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -196,6 +220,26 @@ mod tests {
             assert!(!check(&ours, &http, &serve(not_a_node).await).await.online);
         }
         assert!(!check(&ours, &http, "http://127.0.0.1:9").await.online);
+    }
+
+    #[test]
+    fn nobody_is_marked_down_for_trouble_on_our_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = node(dir.path(), "a");
+        let good = Check { online: true, matches: Some(true), blocks_behind: Some(3), ..Check::default() };
+        assert!(good.passed());
+        for bad in [Check { online: false, ..good.clone() }, Check { matches: Some(false), ..good.clone() },
+            Check { matches: None, ..good.clone() }, Check { blocks_behind: Some(100), ..good.clone() }] {
+            assert!(!bad.passed());
+        }
+        let seen = |c: &Check| BTreeMap::from([(OURS.to_string(), c.clone())]);
+        assert!(own_is_down(&app, true, &seen(&good)), "no news from Hive yet");
+        *app.last_progress.lock().unwrap() = Some(Instant::now());
+        assert!(!own_is_down(&app, true, &seen(&good)));
+        assert!(own_is_down(&app, true, &seen(&Check::default())), "our own address doesn't answer");
+        assert!(!own_is_down(&app, false, &BTreeMap::new()));
+        app.hive_block.store(FROM + 100, Ordering::Relaxed);
+        assert!(own_is_down(&app, true, &seen(&good)), "we're behind");
     }
 
     #[tokio::test]

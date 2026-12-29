@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 const START: u64 = 112_830_000; // after every HiveDEX rule change so far
 const FEES: &str = "hivedex.exchange";
-const PARTNER: &str = "hive-swap.com";
+const PARTNER: &str = "hivedex-nft-fees";
 const ONE: u64 = 1_000_000; // HASHSCORE has 6 decimals
 const PRICE: &str = "500.000000 HASHSCORE";
 

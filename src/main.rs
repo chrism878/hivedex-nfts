@@ -3,6 +3,7 @@
 
 mod check;
 mod guard;
+mod uptime;
 
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
@@ -48,6 +49,8 @@ struct App {
     public_url: Option<String>,
     /// How every node on the list did, and when that was.
     checks: Mutex<Option<(Instant, BTreeMap<String, check::Check>)>>,
+    /// How often each of them passed, day by day.
+    uptime: Mutex<uptime::Uptime>,
     downloads: Arc<tokio::sync::Semaphore>,
 }
 
@@ -98,6 +101,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = chain.config();
     println!("hivedex-nftd {} on {}, starting block {}", env!("CARGO_PKG_VERSION"), cfg.id, cfg.start_block);
 
+    // An archive from before the chain was started over isn't this ledger's.
+    if let Ok(old) = std::fs::read(format!("{dir}/archive.json")) {
+        if serde_json::from_slice::<ArchiveInfo>(&old).map_or(true, |info| info.block < cfg.start_block) {
+            for file in ["archive.json", "archive.txt.gz"] {
+                let _ = std::fs::remove_file(format!("{dir}/{file}"));
+            }
+        }
+    }
+
     // Only a made-up chain for local testing would start anywhere else.
     let genesis = env("HIVEDEX_GENESIS_BLOCK", &MAINNET_GENESIS_BLOCK.to_string()).parse()?;
     let ledger = HivedexLedger::open(format!("{dir}/hivedex-tokens.redb"), genesis)?;
@@ -112,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ledger,
         hive_block: AtomicU64::new(0),
         last_progress: Mutex::default(),
+        uptime: Mutex::new(uptime::Uptime::load(std::path::Path::new(&dir))),
         dir: dir.into(),
         public_url: public_url.clone(),
         checks: Mutex::default(),
@@ -347,7 +360,8 @@ async fn health(State(app): State<Arc<App>>) -> Reply {
         "fee_account": rule.account, "fee_partner": rule.partner, "create_fee_raw": rule.create_fee_raw,
         "sale_fee_bps": cfg.sale_fee_bps, "hold_fee_bps": cfg.hold_fee_bps,
         "token_hold_fee_raw": cfg.token_hold_fee_raw,
-        "template_fee_raw": cfg.template_fee_raw, "v2_block": cfg.v2_block, "v3_block": cfg.v3_block, "unlimited": hive >= cfg.v3_block, "any_token": hive >= cfg.v2_block,
+        "template_fee_raw": cfg.template_fee_raw, "credits_per_raw": cfg.credits_per_raw, "free_credits": cfg.free_credits,
+        "v2_block": cfg.v2_block, "v3_block": cfg.v3_block, "unlimited": hive >= cfg.v3_block, "any_token": hive >= cfg.v2_block,
         "tokens": cfg.tokens.iter().map(|(symbol, decimals)| json!({"symbol": symbol, "decimals": decimals})).collect::<Vec<_>>(),
         "token_ledger": {"synced_block": ledger, "ready": ledger + 100 >= hive && !app.ledger.disagrees(), "disagrees": app.ledger.disagrees()},
         "synced_block": synced, "hive_block": hive, "blocks_behind": behind, "state_root": root,
@@ -426,9 +440,11 @@ async fn nodes(State(app): State<Arc<App>>) -> Reply {
     let list = app.chain.nodes()?;
     let checks = app.checks.lock().unwrap();
     let of = |name: &str| checks.as_ref().and_then(|(_, all)| all.get(name));
+    let uptime = app.uptime.lock().unwrap();
+    let today = uptime::today();
     let list: Vec<_> = list
         .iter()
-        .map(|n| json!({"account": n.account, "name": n.name, "url": n.url, "region": n.region, "since_block": n.block_num, "check": of(&n.account)}))
+        .map(|n| json!({"account": n.account, "name": n.name, "url": n.url, "region": n.region, "since_block": n.block_num, "check": of(&n.account), "week": uptime.week(&n.account, today)}))
         .collect();
     let archive = app.public_url.as_ref().map(|url| json!({"url": url, "check": of(check::OURS)}));
     let ago = checks.as_ref().map(|(at, _)| at.elapsed().as_secs());
