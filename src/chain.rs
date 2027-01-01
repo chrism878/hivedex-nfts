@@ -1090,6 +1090,7 @@ impl NftChain {
                             let Ok(Some(ParsedCustomJson {
                                 sender,
                                 op: ProtocolOp::TokenTransferMany { symbol, recipients, memo: Some(memo) },
+                                posting: _,
                             })) = parse_custom_json(cj)
                             else {
                                 continue;

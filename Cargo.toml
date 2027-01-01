@@ -1,6 +1,6 @@
 [package]
 name = "hivedex-nft"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/chrism878/hivedex-nfts"
@@ -9,9 +9,9 @@ publish = false
 
 [dependencies]
 # Same types and text checks as HiveDEX itself, so this can be merged into it later.
-hivedex-protocol = { git = "https://github.com/CryptoGnome/hivedex", rev = "5341725" }
-hivedex-engine = { git = "https://github.com/CryptoGnome/hivedex", rev = "5341725" }
-hivedex-hive-rpc = { git = "https://github.com/CryptoGnome/hivedex", rev = "5341725" }
+hivedex-protocol = { git = "https://github.com/CryptoGnome/hivedex", rev = "fad0ada" }
+hivedex-engine = { git = "https://github.com/CryptoGnome/hivedex", rev = "fad0ada" }
+hivedex-hive-rpc = { git = "https://github.com/CryptoGnome/hivedex", rev = "fad0ada" }
 axum = "0.8"
 blake3 = "1.5"
 flate2 = "1.0"

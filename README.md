@@ -46,6 +46,9 @@ the node may stop and wait at the first sale paid in a token.
 | Update | `git fetch --depth 1 origin ready && git reset --hard FETCH_HEAD && docker compose up -d --build` |
 | Remove it and its data | `docker compose down -v` |
 
+**Update to 0.6.1 or later before January 5, 2027, about 13:00 UTC** (Hive block 113,150,000). HiveDEX's rules change at that
+block, and an older version can no longer check sales paid in tokens. The NFT rules are the same, and nothing starts over.
+
 If you installed it before December 29, 2026, please update. The test chain started over at block 112,945,000 with new
 rules, and an older version works out a different ledger. After updating, it throws the old one away by itself.
 

@@ -866,8 +866,8 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hivedex-engine"
-version = "0.9.3"
-source = "git+https://github.com/CryptoGnome/hivedex?rev=5341725#53417250ab5dcab75cd11d5862f14b87cb910765"
+version = "0.12.0"
+source = "git+https://github.com/CryptoGnome/hivedex?rev=fad0ada#fad0adabaaf295c4ca60235d19fac6955cbe40ca"
 dependencies = [
  "blake3",
  "hex",
@@ -882,8 +882,8 @@ dependencies = [
 
 [[package]]
 name = "hivedex-hive-rpc"
-version = "0.9.3"
-source = "git+https://github.com/CryptoGnome/hivedex?rev=5341725#53417250ab5dcab75cd11d5862f14b87cb910765"
+version = "0.12.0"
+source = "git+https://github.com/CryptoGnome/hivedex?rev=fad0ada#fad0adabaaf295c4ca60235d19fac6955cbe40ca"
 dependencies = [
  "futures-util",
  "hivedex-protocol",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-nft"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "blake3",
@@ -918,8 +918,8 @@ dependencies = [
 
 [[package]]
 name = "hivedex-protocol"
-version = "0.9.3"
-source = "git+https://github.com/CryptoGnome/hivedex?rev=5341725#53417250ab5dcab75cd11d5862f14b87cb910765"
+version = "0.12.0"
+source = "git+https://github.com/CryptoGnome/hivedex?rev=fad0ada#fad0adabaaf295c4ca60235d19fac6955cbe40ca"
 dependencies = [
  "blake3",
  "hex",
